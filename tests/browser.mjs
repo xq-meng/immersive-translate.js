@@ -11,7 +11,10 @@ before(async () => {
 });
 after(async () => browser?.close());
 
-async function setup(t, html, settings = {}, url = 'https://reader.test/article') {
+// Most existing scenarios start with a manual action. Test the real defaults
+// through loadPage, keeping those manual fixtures explicitly opted out.
+const setup = (t, html, settings, url) => loadPage(t, html, {defaultTranslate:false, ...settings}, url, 'en');
+async function loadPage(t, html, settings = {}, url = 'https://reader.test/article', lang = '') {
   const page = await browser.newPage({ viewport: { width: 1024, height: 760 } });
   const errors = [];
   page.on('pageerror', error => errors.push(error.stack || error.message));
@@ -24,6 +27,7 @@ async function setup(t, html, settings = {}, url = 'https://reader.test/article'
     contentType: 'text/html; charset=utf-8', body: '<!doctype html><body>' + html + '</body>',
   }));
   await page.goto(url);
+  if (lang) await page.evaluate(lang => document.documentElement.lang = lang, lang);
   await page.evaluate(settings => {
     window.calls = [];
     window.menus = new Map();
@@ -163,7 +167,7 @@ test('settings preview fits a small screen and changes languages without transla
   await prefs.getByRole('button', {name:'OpenAI 兼容'}).click();
   assert.equal(await prefs.locator('.sample span').getAttribute('lang'), 'ja');
   assert.match(await prefs.locator('.sample span').evaluate(el => el.style.fontFamily), /Times New Roman/);
-  assert.equal(await prefs.locator('.switch').isDisabled(), true);
+  assert.equal(await prefs.getByLabel('本站翻译方式').isDisabled(), true);
   assert.ok(await prefs.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
   assert.deepEqual(await sent(page), []);
 });
@@ -239,7 +243,7 @@ test('closing the settings tab cancels a probe and never saves a draft', async t
   await page.waitForFunction(() => calls.length === 1);
   await prefs.close();
   await page.waitForFunction(() => calls[0].aborted);
-  assert.deepEqual(await page.evaluate(() => settings), {});
+  assert.deepEqual(await page.evaluate(() => settings), {defaultTranslate:false});
   const next = await openSettings(page);
   assert.equal(await button(next,'Google 翻译').getAttribute('aria-pressed'), 'true');
 });
@@ -396,8 +400,8 @@ test('rate limit, manual retry, style and target changes, site opt-in', async t 
   assert.equal(await page.locator(output).evaluate(el => el.style.borderRadius), '0.35em');
   await prefs.getByLabel('目标语言').selectOption('ja');
   await page.locator(output + '[lang="ja"]').waitFor();
-  await prefs.locator('.switch').check();
-  assert.deepEqual(await page.evaluate(() => settings), { target:'ja', style:'tint', 'auto:https://reader.test':true });
+  await prefs.getByLabel('本站翻译方式').selectOption('on');
+  assert.deepEqual(await page.evaluate(() => settings), { defaultTranslate:false, target:'ja', style:'tint', 'auto:https://reader.test':true });
 });
 
 test('long paragraphs are split within limits and joined in order', async t => {
@@ -425,6 +429,186 @@ test('repo layout skips file links and toolbar labels while keeping README prose
 
 const button = (page, name) => page.getByRole('button', { name, exact: true });
 const api = { base: 'https://translate.test/v1/', model: 'test-model', key: 'dummy-key' };
+
+test('fresh defaults translate foreign articles, persist exceptions and sync the settings tabs', async t => {
+  const page = await loadPage(t, '<article><p>Automatic translation</p></article>', {}, undefined, 'en-US');
+  await count(page,1);
+  assert.deepEqual(await menuLabels(page), ['恢复原文','打开设置']);
+  const prefs = await openSettings(page);
+  const other = await openSettings(page);
+  assert.equal(await prefs.getByLabel('默认翻译').isChecked(), true);
+  assert.equal(await prefs.getByLabel('本站翻译方式').inputValue(), 'default');
+  assert.deepEqual(await prefs.locator('.chips button').allTextContents(), ['简体中文','繁体中文']);
+  const add = prefs.getByLabel('添加不翻译的语言');
+  await add.selectOption({label:'英语'});
+  await count(page,0);
+  await button(other,'移除英语').waitFor();
+  assert.equal(await add.locator('option[value="en"]').count(), 0);
+  const saved = await page.evaluate(()=>settings);
+  assert.deepEqual(saved.excludedLanguages, ['zh-CN','zh-TW','en']);
+  const uk = await loadPage(t,'<article><p>Different page</p></article>',saved,'https://other.test','en_GB');
+  await uk.waitForTimeout(300);
+  assert.deepEqual(await sent(uk), []);
+  await button(other,'移除英语').click();
+  await count(page,1);
+  assert.equal((await sent(page)).length,1);
+  await prefs.getByLabel('默认翻译').uncheck();
+  await count(page,0);
+  await other.waitForFunction(()=>!document.querySelector('.switch').checked);
+  assert.equal(await page.evaluate(()=>settings.defaultTranslate), false);
+  await other.getByLabel('默认翻译').check();
+  await count(page,1);
+});
+
+test('excluding the current language cancels the pending request and discards late responses', async t => {
+  const page = await loadPage(t, '<article><p>Pending translation</p></article>', ai, undefined, 'zh');
+  const prefs = await openSettings(page);
+  await page.evaluate(() => {
+    window.delay = 750;
+    document.documentElement.lang = 'en-US';
+  });
+  await page.waitForFunction(() => calls.length === 1);
+  await prefs.getByLabel('添加不翻译的语言').selectOption('en');
+  await page.waitForFunction(() => calls[0].aborted);
+  await page.waitForTimeout(800);
+  assert.deepEqual(await menuLabels(page), ['翻译正文','打开设置']);
+  assert.equal(await page.locator(output).count(), 0);
+  assert.equal((await sent(page)).length, 1);
+});
+
+test('editing an unrelated exclusion preserves a manual stop', async t => {
+  const page = await loadPage(t, '<article><p>Original text</p></article>', {}, undefined, 'en');
+  await count(page,1);
+  await menuToggle(page);
+  await count(page,0);
+  const prefs = await openSettings(page);
+  await prefs.getByLabel('添加不翻译的语言').selectOption('ja');
+  await button(prefs,'移除日语').click();
+  await page.waitForFunction(() => settings.excludedLanguages?.length === 2);
+  await page.locator('article').evaluate(el => el.insertAdjacentHTML('beforeend','<p>New paragraph</p>'));
+  await page.waitForTimeout(350);
+  assert.deepEqual(await menuLabels(page), ['翻译正文','打开设置']);
+  assert.deepEqual(await sent(page), ['Original text']);
+});
+
+test('Chinese script, region and locale variants skip the entire page before any request', async t => {
+  const page = await loadPage(t,'<article><p>Even this English quote is skipped</p></article>', ai, undefined,'zh-CN');
+  for (const lang of ['zh-CN','zh-Hans-SG','zh_TW','ZH-hant','zh-HK','zh-MO','zh','zh-SG']) {
+    await page.evaluate(lang=>document.documentElement.lang=lang,lang);
+    await page.waitForTimeout(90);
+    assert.deepEqual(await menuLabels(page), ['翻译正文','打开设置']);
+  }
+  assert.deepEqual(await sent(page),[]);
+  await menuToggle(page);
+  await count(page,1);
+  assert.deepEqual(await sent(page),['Even this English quote is skipped']);
+  await menuToggle(page);
+  await page.evaluate(()=>document.documentElement.lang='en-US');
+  await page.locator('article').evaluate(el=>el.insertAdjacentHTML('beforeend','<p>New text after restore</p>'));
+  await page.waitForTimeout(350);
+  assert.equal(await page.locator(output).count(),0);
+  assert.equal((await sent(page)).length,1);
+});
+
+test('untagged pages never auto-translate, even with a site opt-in and foreign content', async t => {
+  const page = await loadPage(t, `<meta property="og:locale" content="en_US">
+    <article lang="en"><p>This is an article in English</p></article>`,
+    {...ai, excludedLanguages:[], 'auto:https://reader.test':true});
+  const prefs = await openSettings(page);
+  await prefs.getByText('网页未标注有效语言，本页仅手动翻译。').waitFor();
+  await page.locator('article').evaluate(el => el.insertAdjacentHTML('beforeend','<p>Another paragraph</p>'));
+  for (const lang of ['', '  ', 'und', 'mul', 'zxx', 'invalid tag']) {
+    await page.evaluate(lang => document.documentElement.lang = lang, lang);
+    await page.waitForTimeout(80);
+    assert.deepEqual(await menuLabels(page), ['翻译正文','打开设置']);
+  }
+  assert.deepEqual(await sent(page), []);
+  await menuToggle(page);
+  await count(page,2);
+  assert.deepEqual(await sent(page), ['This is an article in English','Another paragraph']);
+});
+
+test('adding and removing the page language starts and stops automatic translation', async t => {
+  const page = await loadPage(t,'<article><p>First paragraph</p></article>');
+  await page.waitForTimeout(300);
+  assert.deepEqual(await sent(page), []);
+  await page.evaluate(() => document.documentElement.lang = 'en');
+  await count(page,1);
+  await page.evaluate(() => {
+    document.documentElement.removeAttribute('lang');
+    document.querySelector('article').innerHTML = '<p>Second paragraph</p>';
+  });
+  await page.waitForTimeout(400);
+  assert.deepEqual(await menuLabels(page), ['翻译正文','打开设置']);
+  assert.equal(await page.locator(output).count(), 0);
+  assert.deepEqual(await sent(page), ['First paragraph']);
+  await page.evaluate(() => document.documentElement.lang = 'en-GB');
+  await count(page,1);
+  assert.deepEqual(await sent(page), ['First paragraph','Second paragraph']);
+});
+
+test('removing just Traditional Chinese allows conversion while Simplified Chinese remains excluded', async t => {
+  const page = await loadPage(t,'<main><p>這是繁體中文的網頁。</p></main>', {}, undefined, 'zh-Hant-HK');
+  const prefs = await openSettings(page);
+  assert.deepEqual(await sent(page),[]);
+  await button(prefs,'移除繁体中文').click();
+  await count(page,1);
+  assert.deepEqual(await sent(page),['這是繁體中文的網頁。']);
+  await page.evaluate(()=>document.documentElement.lang='zh-Hans-CN');
+  await count(page,0);
+  await button(prefs,'移除简体中文').click();
+  await page.waitForFunction(()=>settings.excludedLanguages?.length===0);
+  const fresh = await loadPage(t,'<p>An English note</p>',await page.evaluate(()=>settings),undefined,'zh-CN');
+  await count(fresh,1);
+});
+
+test('site exceptions override the switch and all automatic modes respect excluded languages', async t => {
+  const page = await loadPage(t,'<p>A new story</p>', {'auto:https://reader.test':false, api}, undefined,'en');
+  const prefs = await openSettings(page);
+  const mode = prefs.getByLabel('本站翻译方式');
+  assert.equal(await mode.inputValue(),'off');
+  assert.deepEqual(await sent(page),[]);
+  await mode.selectOption('default');
+  await count(page,1);
+  assert.equal(await page.evaluate(()=>settings['auto:https://reader.test']), null);
+  await prefs.getByLabel('默认翻译').uncheck();
+  await count(page,0);
+  await mode.selectOption('on');
+  await count(page,1);
+  await button(prefs,'OpenAI 兼容').click();
+  await count(page,0);
+  assert.equal((await sent(page)).length,1);
+  await mode.selectOption('on');
+  await count(page,1);
+  assert.equal((await requests(page)).at(-1).body.model,'test-model');
+  await prefs.getByLabel('添加不翻译的语言').selectOption('en');
+  await count(page,0);
+  await menuToggle(page);
+  await count(page,1);
+  await prefs.getByLabel('默认翻译').check();
+  await page.waitForFunction(()=>settings.defaultTranslate);
+  assert.equal(await page.locator(output).count(),1);
+});
+
+test('source language exceptions normalize Japanese, Korean and French locale tags', async t => {
+  const page = await loadPage(t,'<article><p>これは日本語の文章です。</p></article>',{excludedLanguages:['ja','ko','fr']},undefined,'ja-JP');
+  await page.waitForTimeout(250);
+  assert.deepEqual(await sent(page),[]);
+  await page.evaluate(()=>{
+    document.documentElement.lang='ko_KR';
+    document.querySelector('article p').textContent='한국어 문장입니다.';
+  });
+  await page.waitForTimeout(350);
+  assert.deepEqual(await sent(page),[]);
+  await page.evaluate(()=>{
+    document.documentElement.lang='fr-CA';
+    document.querySelector('article p').textContent='Bonjour tout le monde';
+  });
+  await page.waitForTimeout(350);
+  assert.deepEqual(await sent(page),[]);
+  await page.evaluate(()=>document.documentElement.lang='es-ES');
+  await count(page,1);
+});
 
 test('sibling settings tabs keep unsaved drafts without restoring stale credentials', async t => {
   const page = await setup(t, '<p>Sample text</p>', {provider:'openai',api});
@@ -465,7 +649,7 @@ test('configure, probe with sample only, save, translate and switch with separat
   await prefs.getByText(/连接成功/).waitFor();
   assert.deepEqual(await sent(page), ['Hello, world!']);
   assert.equal(await page.evaluate(() => 'response_format' in calls[0].body), false);
-  assert.deepEqual(await page.evaluate(() => settings), {});
+  assert.deepEqual(await page.evaluate(() => settings), {defaultTranslate:false});
   await button(prefs, '保存并启用').click();
   await menuToggle(page);
   await count(page, 1);
@@ -484,7 +668,7 @@ test('configure, probe with sample only, save, translate and switch with separat
   assert.deepEqual(call.body.messages[1], { role: 'user', content: 'Run ⟦1⟧ here.' });
   assert.ok(!JSON.stringify(call.body).includes(api.key));
   assert.ok(!(await prefs.locator('.ui').innerHTML()).includes(api.key));
-  assert.deepEqual(await page.evaluate(() => settings), { provider:'openai', api });
+  assert.deepEqual(await page.evaluate(() => settings), { defaultTranslate:false, provider:'openai', api });
   await button(prefs, 'Google 翻译').click();
   await count(page, 1);
   assert.equal(await page.locator(output).innerText(), 'zh-CN Run example() here.');
@@ -562,14 +746,15 @@ test('site opt-in for Google does not silently enable paid translation', async t
   await page.waitForTimeout(350);
   assert.deepEqual(await sent(page), []);
   const prefs = await openSettings(page);
-  assert.equal(await prefs.locator('.switch').isChecked(), false);
-  await prefs.locator('.switch').check();
+  const mode = prefs.getByLabel('本站翻译方式');
+  assert.equal(await mode.inputValue(), 'default');
+  await mode.selectOption('on');
   await count(page, 1);
-  await prefs.locator('.switch').uncheck();
+  await mode.selectOption('off');
   await button(prefs, 'Google 翻译').click();
-  assert.equal(await prefs.locator('.switch').isChecked(), true);
+  await prefs.waitForFunction(() => document.querySelector('.siteMode').value === 'on');
   await button(prefs, 'OpenAI 兼容').click();
-  assert.equal(await prefs.locator('.switch').isChecked(), false);
+  await prefs.waitForFunction(() => document.querySelector('.siteMode').value === 'off');
 });
 
 test('a stale tab cannot restore a removed key when switching providers', async t => {

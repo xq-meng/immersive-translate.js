@@ -19,7 +19,7 @@ try {
     await page.setContent(html);
     await page.evaluate(() => {
       window.requests = [];
-      const settings = {provider:'openai', api:{base:'https://mock.test/v1', model:'demo', key:''}};
+      const settings = {defaultTranslate:false, provider:'openai', api:{base:'https://mock.test/v1', model:'demo', key:''}};
       window.GM_getValue = (k,d) => settings[k] ?? d;
       window.GM_setValue = () => {};
       window.GM_registerMenuCommand = (_, fn) => { window.startReading ??= fn; };

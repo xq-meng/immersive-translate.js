@@ -2,8 +2,8 @@
 // @name         沉浸式翻译
 // @name:en      Immersive Translate
 // @namespace    urn:duidu:userscript
-// @version      0.10.0
-// @description  只翻译网页正文，支持 Google 和 OpenAI 兼容接口。Alt+S 切换正文翻译，Alt+Q 切换当前段落。
+// @version      0.11.0
+// @description  自动翻译网页正文和评论，默认跳过简繁中文和未标注语言的页面。支持 Google 和 OpenAI 兼容接口。Alt+S 切换正文翻译，Alt+Q 切换当前段落。
 // @homepageURL  https://github.com/xq-meng/immersive-translate.js
 // @updateURL    https://raw.githubusercontent.com/xq-meng/immersive-translate.js/main/duidu.user.js
 // @downloadURL  https://raw.githubusercontent.com/xq-meng/immersive-translate.js/main/duidu.user.js
@@ -29,6 +29,15 @@
     'zh-CN': '简体中文', 'zh-TW': '繁體中文', en: 'English', ja: '日本語',
     ko: '한국어', fr: 'Français', de: 'Deutsch', es: 'Español',
   };
+  const sourceLanguages = {
+    'zh-CN':'简体中文', 'zh-TW':'繁体中文', en:'英语', ja:'日语', ko:'韩语', fr:'法语', de:'德语',
+    es:'西班牙语', it:'意大利语', pt:'葡萄牙语', ru:'俄语', ar:'阿拉伯语', nl:'荷兰语',
+    vi:'越南语', th:'泰语', id:'印尼语', ms:'马来语', hi:'印地语', tr:'土耳其语', pl:'波兰语',
+    sv:'瑞典语', da:'丹麦语', no:'挪威语', fi:'芬兰语', cs:'捷克语', el:'希腊语', he:'希伯来语',
+    hu:'匈牙利语', uk:'乌克兰语', ro:'罗马尼亚语', bg:'保加利亚语', sk:'斯洛伐克语',
+    hr:'克罗地亚语', sr:'塞尔维亚语', fa:'波斯语', bn:'孟加拉语', ta:'泰米尔语', ur:'乌尔都语',
+    fil:'菲律宾语', ca:'加泰罗尼亚语', is:'冰岛语', lt:'立陶宛语', lv:'拉脱维亚语', et:'爱沙尼亚语',
+  };
   const styles = { line: '竖线', tint: '浅底', plain: '简洁' };
   const fonts = {
     inherit: {name:'跟随网页', family:'inherit'},
@@ -47,13 +56,19 @@
   let provider = GM_getValue('provider', 'google');
   let api = GM_getValue('api', null);
   const activeApi = () => provider === 'openai' ? api : null;
-  // Keep opt-ins for Google separate from each user-configured API endpoint.
+  // Each origin can override the default independently for Google and each API endpoint.
   const siteKey = () => (activeApi() ? 'auto-api:' + endpoint(api.base) + ':' : 'auto:') + location.origin;
   let target = GM_getValue('target', 'zh-CN');
   let style = GM_getValue('style', 'line');
   let font = GM_getValue('font', 'inherit');
   if (!Object.hasOwn(fonts, font)) font = 'inherit';
-  let auto = GM_getValue(siteKey(), false);
+  let siteAuto = GM_getValue(siteKey(), null);
+  let defaultTranslate = GM_getValue('defaultTranslate', true);
+  const initialExclusions = ['zh-CN', 'zh-TW'];
+  const storedExclusions = GM_getValue('excludedLanguages', initialExclusions);
+  const excludedLanguages = new Set((Array.isArray(storedExclusions) ? storedExclusions : initialExclusions)
+    .filter(key => Object.hasOwn(sourceLanguages, key)));
+  let pageLanguage = detectPageLanguage(), automatic = true;
 
   // Read only inline content owned by the current block. Nested blocks get their own turn.
   const BLOCK = 'p,h1,h2,h3,h4,h5,h6,li,dt,dd,blockquote,figcaption,caption,td,th,summary,div,section,article,main,body';
@@ -323,12 +338,31 @@
     return css.display !== 'none' && css.visibility === 'visible' && css.opacity !== '0';
   }
 
+  // Only the document's explicit language can start automatic translation.
+  function detectPageLanguage() {
+    const tag = document.documentElement.lang.trim().replaceAll('_', '-').toLowerCase();
+    if (!tag) return '';
+    if (tag === 'zh-cht') return 'zh-TW';
+    if (tag === 'zh-chs') return 'zh-CN';
+    let locale;
+    try { locale = new Intl.Locale(tag); }
+    catch { return ''; }
+    const {language, script, region} = locale;
+    if (!/^[a-z]{2,3}$/.test(language) || ['und','mul','zxx','unk'].includes(language)) return '';
+    if (language === 'zh' || language === 'yue') {
+      if (script === 'Hans') return 'zh-CN';
+      if (script === 'Hant' || ['TW','HK','MO'].includes(region) || language === 'yue') return 'zh-TW';
+      return 'zh-CN';
+    }
+    return ['nb','nn'].includes(language) ? 'no' : language;
+  }
+
   function needsTranslation(text) {
     const letters = text.match(/\p{L}/gu)?.length || 0;
     if (letters < 2 || /^(?:https?:\/\/|www\.)\S+$/i.test(text)) return false;
     if (target.startsWith('zh') && !/[\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u.test(text)) {
       const han = text.match(/\p{Script=Han}/gu)?.length || 0;
-      if (han && han / letters >= 0.35) return false;
+      if (han && han / letters >= 0.35) return pageLanguage.startsWith('zh-') && pageLanguage !== target;
     }
     return true;
   }
@@ -1101,11 +1135,33 @@
     updateUI();
   }
 
+  function recheckLanguage() {
+    const lang = detectPageLanguage();
+    if (lang === pageLanguage) return;
+    pageLanguage = lang;
+    if (automatic) applyAutomatic();
+    for (const tab of settingsTabs) tab.sync();
+  }
+
+  function applyAutomatic(restart = false) {
+    const enabled = (siteAuto ?? defaultTranslate) && !!pageLanguage && !excludedLanguages.has(pageLanguage);
+    if (restart || enabled !== !!session) setPage(enabled);
+  }
+
+  function changeAutomation(resume) {
+    // Keep manual translations and don't undo a manual stop on unrelated edits.
+    if (resume && !session) automatic = true;
+    if (automatic) applyAutomatic();
+  }
+
   function toggleParagraph(element) {
     if (!element || element.closest(EXCLUDED)) return;
     const el = element.closest(BLOCK);
     if (!el || !readBlock(el, true).length) return;
-    if (!session) session = new Reading(false);
+    if (!session) {
+      automatic = false;
+      session = new Reading(false);
+    }
     const { exceptions, full, manual } = session;
     if (manual.delete(el) || session.records.has(el)) {
       if (full) exceptions.add(el);
@@ -1136,8 +1192,9 @@
     if (config?.key !== api?.key) cache.clear();
     provider = next;
     api = config;
-    auto = GM_getValue(siteKey(), false);
-    restartReading();
+    siteAuto = GM_getValue(siteKey(), null);
+    if (automatic) applyAutomatic(true);
+    else restartReading();
     updateUI();
   }
 
@@ -1296,6 +1353,13 @@
     .switch::after {content:"";display:block;width:16px;height:16px;border-radius:50%;background:white}
     .switch:checked {background:#087563}
     .switch:checked::after {transform:translateX(16px)}
+    .exclude {margin-top:18px;border-top:1px solid var(--border);padding-top:15px}
+    .chips {display:flex;gap:7px;flex-wrap:wrap;margin:10px 0}
+    .chips button {display:flex;align-items:center;gap:5px;padding:5px 9px;background:var(--tint);color:var(--green);font-size:13px}
+    .chips button:hover {box-shadow:inset 0 0 0 1px var(--green)}
+    .chips:empty {display:none}
+    .addLanguage {display:block;width:100%;margin-top:10px}
+    .siteMode {width:140px}
     .status {margin-top:18px;border-top:1px solid var(--border);padding-top:15px}
     .keys {gap:4px}
     kbd {font:500 12px/1.25 system-ui;min-width:25px;text-align:center;padding:4px 6px;
@@ -1357,7 +1421,8 @@
       if (!ready) return;
       if (resetService) { savedApi = GM_getValue('api', null); revision++; }
       send('preferences', {
-        style, font, target, auto, resetService, force, revision, enabled:!!activeApi() && !!savedApi,
+        style, font, target, siteAuto, defaultTranslate, pageLanguage, excludedLanguages:[...excludedLanguages],
+        resetService, force, revision, enabled:!!activeApi() && !!savedApi,
         saved:savedApi && {base:savedApi.base, model:savedApi.model, hasKey:!!savedApi.key},
       });
     }
@@ -1392,7 +1457,7 @@
       if (type === 'ready' && !ready) {
         ready = true;
         URL.revokeObjectURL(url);
-        send('init', {host:location.host, languages, styles, fonts});
+        send('init', {host:location.host, languages, sourceLanguages, styles, fonts});
         sync(true);
         send('status', readingStatus());
         return;
@@ -1424,10 +1489,19 @@
         target = data;
         GM_setValue('target', target);
         restartReading();
-      } else if (type === 'auto') {
-        auto = !!data;
-        GM_setValue(siteKey(), auto);
-        if (auto && !session?.full) setPage(true);
+      } else if (type === 'defaultTranslate' && typeof data === 'boolean') {
+        defaultTranslate = data;
+        GM_setValue('defaultTranslate', defaultTranslate);
+        changeAutomation(defaultTranslate && siteAuto == null);
+      } else if (type === 'siteAuto' && [null,true,false].includes(data)) {
+        siteAuto = data;
+        GM_setValue(siteKey(), siteAuto);
+        changeAutomation(siteAuto ?? defaultTranslate);
+      } else if ((type === 'exclude' || type === 'include') && Object.hasOwn(sourceLanguages, data)) {
+        if (type === 'exclude') excludedLanguages.add(data);
+        else excludedLanguages.delete(data);
+        GM_setValue('excludedLanguages', [...excludedLanguages]);
+        changeAutomation(type === 'include' && data === pageLanguage);
       } else if (type === 'provider' && ['google','openai'].includes(data)) {
         switchProvider(data);
       } else if (type === 'save') {
@@ -1444,7 +1518,7 @@
     const doc = document;
     const channel = new BroadcastChannel(name);
     const send = (type, data) => channel.postMessage({type, data});
-    let saved, target, style, fonts, font, enabled;
+    let saved, target, style, fonts, font, enabled, sourceLanguages;
     let draftKey, keyEndpoint = '', dirty = false;
     const closing = () => send('close');
     window.addEventListener('pagehide', () => send('detach'), {once:true});
@@ -1550,13 +1624,35 @@
       de:'Lesen erweitert unseren Horizont.', es:'La lectura nos abre un mundo más amplio.',
     };
 
+    const automation = card(right, '自动翻译', 'M13 2 4 14h7l-1 8 10-12h-8l1-8Z');
+    const toggle = make(automation, 'label', 'row');
+    make(toggle, 'span', '', '默认翻译');
+    const defaultSwitch = make(toggle, 'input', 'switch');
+    defaultSwitch.type = 'checkbox';
+    defaultSwitch.onchange = () => send('defaultTranslate', defaultSwitch.checked);
+    const autoHint = make(automation, 'p', 'notice');
+    const exclude = make(automation, 'div', 'exclude');
+    make(exclude, 'div', '', '不翻译的语言');
+    const chips = make(exclude, 'div', 'chips');
+    const addLanguage = make(exclude, 'select', 'addLanguage');
+    addLanguage.setAttribute('aria-label', '添加不翻译的语言');
+    addLanguage.onchange = () => {
+      if (addLanguage.value) send('exclude', addLanguage.value);
+      addLanguage.value = '';
+    };
+    make(exclude, 'p', 'notice', '这些语言和未标注语言的页面只支持手动翻译。');
+
     const site = card(right, '当前网站', 'M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0M3 12h18M12 3c-5 5-5 13 0 18 5-5 5-13 0-18');
     const origin = make(site, 'div', 'origin');
-    const toggle = make(site, 'label', 'row');
-    make(toggle, 'span', '', '自动翻译正文');
-    const checkbox = make(toggle, 'input', 'switch');
-    checkbox.type = 'checkbox';
-    const autoHint = make(site, 'p', 'notice');
+    const modeRow = make(site, 'label', 'row');
+    make(modeRow, 'span', '', '翻译方式');
+    const siteMode = make(modeRow, 'select', 'siteMode');
+    siteMode.setAttribute('aria-label', '本站翻译方式');
+    for (const [key, label] of [['default','跟随默认'], ['on','自动翻译'], ['off','仅手动翻译']]) {
+      make(siteMode, 'option', '', label).value = key;
+    }
+    siteMode.onchange = () => send('siteAuto', siteMode.value === 'default' ? null : siteMode.value === 'on');
+    const siteHint = make(site, 'p', 'notice');
     const status = make(site, 'div', 'status');
     status.setAttribute('role', 'status');
     const failure = make(site, 'button', 'failure');
@@ -1579,6 +1675,34 @@
       preview.textContent = examples[target];
       preview.lang = target;
       styleText(preview, style, fonts[font].family);
+    }
+
+    function automationPreferences(data) {
+      const {defaultTranslate, siteAuto, pageLanguage, excludedLanguages} = data;
+      defaultSwitch.checked = defaultTranslate;
+      siteMode.value = siteAuto == null ? 'default' : siteAuto ? 'on' : 'off';
+      const destination = enabled ? new URL(data.saved.base).host : 'Google 翻译';
+      autoHint.textContent = '开启后，网页正文和评论会自动发送至 ' + destination + '。' +
+        (enabled ? '使用 API 可能产生费用。' : '');
+      const language = sourceLanguages[pageLanguage] || pageLanguage;
+      if (!language) siteHint.textContent = '网页未标注有效语言，本页仅手动翻译。';
+      else if (excludedLanguages.includes(pageLanguage)) siteHint.textContent = '已排除' + language + '，本页仅手动翻译。';
+      else siteHint.textContent = '网页语言为' + language + '，' +
+        ((siteAuto ?? defaultTranslate) ? '自动翻译已开启。' : '仅手动翻译。');
+      chips.replaceChildren();
+      for (const key of excludedLanguages) {
+        const label = sourceLanguages[key];
+        const remove = make(chips, 'button', '', label);
+        remove.setAttribute('aria-label', '移除' + label);
+        icon(remove, 'M6 6l12 12M18 6 6 18', 14);
+        remove.onclick = () => send('include', key);
+      }
+      addLanguage.replaceChildren();
+      make(addLanguage, 'option', '', '＋ 添加语言').value = '';
+      for (const [key, label] of Object.entries(sourceLanguages)) {
+        if (!excludedLanguages.includes(key)) make(addLanguage, 'option', '', label).value = key;
+      }
+      addLanguage.disabled = addLanguage.length === 1;
     }
 
     function report(message = '', error = false) {
@@ -1611,12 +1735,9 @@
       setKey(undefined);
       notice.textContent = !showApi ? '无需密钥。待译文字会发送至 Google 翻译。' :
         enabled ? '正在使用 ' + saved.model + ' · ' + new URL(saved.base).host : '填写下方配置，保存后启用。';
-      checkbox.disabled = showApi && !enabled;
-      autoHint.textContent = checkbox.disabled ? '请先保存并启用翻译服务。' :
-        '开启后，访问本站时会自动将正文发送至 ' + (enabled ? new URL(saved.base).host : 'Google 翻译') + '。';
+      siteMode.disabled = showApi && !enabled;
     }
 
-    checkbox.onchange = () => send('auto', checkbox.checked);
     base.oninput = model.oninput = () => { dirty = true; cancelTest(); };
     clearKey.onclick = () => { dirty = true; setKey(''); };
     enterKey.onclick = () => {
@@ -1652,6 +1773,7 @@
     channel.onmessage = ({data:{type, data}}) => {
       if (type === 'init') {
         origin.textContent = data.host;
+        sourceLanguages = data.sourceLanguages;
         for (const [key, name] of Object.entries(data.languages)) make(languageSelect, 'option', '', name).value = key;
         fonts = data.fonts;
         for (const [key, {name, family}] of Object.entries(fonts)) {
@@ -1667,12 +1789,12 @@
       } else if (type === 'preferences') {
         ({style, font, target, enabled} = data);
         preferences();
-        checkbox.checked = data.auto;
+        automationPreferences(data);
         if (data.resetService) {
           saved = data.saved;
           if (dirty && !data.force) {
             cancelTest();
-            checkbox.disabled = true;
+            siteMode.disabled = true;
             report('其他设置页已切换或更新服务，请重新打开设置后再编辑。', true);
             return;
           }
@@ -1692,7 +1814,10 @@
     send('ready');
   }
 
-  const togglePage = () => setPage(!session);
+  const togglePage = () => {
+    automatic = false;
+    setPage(!session);
+  };
   document.addEventListener('keydown', e => {
     if (!e.isTrusted || e.isComposing || e.repeat || e.defaultPrevented || e.target.closest?.('[data-duidu-ui]')) return;
     if (!e.altKey || e.ctrlKey || e.metaKey || e.shiftKey || !['KeyS', 'KeyQ'].includes(e.code)) return;
@@ -1706,6 +1831,8 @@
     }
   }, true);
 
-  setPage(auto);
+  new MutationObserver(recheckLanguage).observe(document.documentElement, {attributeFilter:['lang']});
+  applyAutomatic();
+  updateUI();
   GM_registerMenuCommand('打开设置', openSettings);
 })();
