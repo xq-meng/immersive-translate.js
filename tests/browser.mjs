@@ -11,7 +11,7 @@ before(async () => {
 });
 after(async () => browser?.close());
 
-async function setup(t, html, settings = {}) {
+async function setup(t, html, settings = {}, url = 'https://reader.test/article') {
   const page = await browser.newPage({ viewport: { width: 1024, height: 760 } });
   const errors = [];
   page.on('pageerror', error => errors.push(error.message));
@@ -20,10 +20,10 @@ async function setup(t, html, settings = {}) {
     assert.deepEqual(errors, []);
   });
   page.setDefaultTimeout(5500);
-  await page.route('https://reader.test/**', route => route.fulfill({
+  await page.route('**/*', route => route.fulfill({
     contentType: 'text/html', body: '<!doctype html><body>' + html + '</body>',
   }));
-  await page.goto('https://reader.test/article');
+  await page.goto(url);
   await page.evaluate(settings => {
     window.calls = [];
     window.menus = {};
@@ -372,6 +372,77 @@ test('without landmarks the densest prose wins and unrelated columns stay untouc
     'The story','A detailed paragraph that introduces the main topic to readers.',
     'Another paragraph continues with background and observations.',
   ].sort());
+});
+
+test('layout classes above main do not hide the article or enable sidebars inside it', async t => {
+  const page = await setup(t, `
+    <div class="grid-container flex-nav-expanded"><div class="main-container fixed-sidebar">
+      <main><article><p>Article text</p><div class="sidebar"><p>Sidebar text</p></div></article></main>
+      <aside><article><p>Sidebar article</p></article></aside>
+    </div></div>
+    <div class="comments"><main><article><p>A much longer reply with its own main landmark</p></article></main></div>`);
+  await toggle(page);
+  await count(page, 1);
+  assert.deepEqual(await sent(page), ['Article text']);
+});
+
+const redditURL = 'https://www.reddit.com/r/PhD/comments/1hwv4cf/how_to_prepare_for_a_viva_if_you_want_to_pass/?rdt=48776';
+
+test('Reddit permalink translates only the matching title and post body, even with layout and slot wrappers', async t => {
+  const page = await setup(t, `
+    <shreddit-app><div class="grid-container theme-rpl grid flex-nav-expanded">
+    <div class="main-container grid fixed-sidebar xs:[&.flex-sidebar]:grid-cols-2">
+    <main id="main-content">
+      <shreddit-post id="t3_other"><h1 slot="title">Another post</h1><p>Other story</p></shreddit-post>
+      <shreddit-post id="t3_1hwv4cf" view-context="CommentsPage">
+        <h1 id="post-title-t3_1hwv4cf" slot="title">Preparing for a defence</h1>
+        <div slot="flair">Post flair</div>
+        <shreddit-post-text-body slot="text-body" post-id="t3_1hwv4cf">
+          <template shadowrootmode="open"><slot name="text-body"></slot></template>
+          <div slot="text-body"><div id="t3_1hwv4cf-post-rtjson-content" property="schema:articleBody">
+            <p>Start with <strong>the thesis</strong>.</p><ol><li><p>Check the figures.</p></li></ol>
+            <p translate="no">Do not send</p><p hidden>Hidden text</p>
+          </div><p>Expand this post</p></div>
+        </shreddit-post-text-body>
+        <p>Voting and sharing</p>
+      </shreddit-post>
+      <shreddit-comment-tree><shreddit-comment><article><p>A reply to this post</p></article></shreddit-comment></shreddit-comment-tree>
+      <article><p>Related story</p></article>
+    </main><aside><p>Community details</p></aside></div></div></shreddit-app>`, {}, redditURL);
+  await toggle(page);
+  await count(page, 3);
+  await page.waitForTimeout(320);
+  assert.deepEqual((await sent(page)).sort(), ['Check the figures.', 'Preparing for a defence', 'Start with the thesis.']);
+  await toggle(page);
+  await count(page, 0);
+});
+
+test('Reddit waits for the current post, follows late slots and switches posts without translating replies', async t => {
+  const page = await setup(t, `
+    <main><article><p>Unrelated recommendation</p></article>
+    <shreddit-comment><p>Early comment</p></shreddit-comment></main>`,
+    {'auto:https://www.reddit.com':true}, redditURL);
+  await page.waitForTimeout(370);
+  assert.deepEqual(await sent(page), []);
+  await page.locator('main').evaluate(el => el.insertAdjacentHTML('afterbegin',
+    '<shreddit-post id="t3_1hwv4cf"><h1 slot="title">First title</h1><div><p>First post</p></div></shreddit-post>'));
+  await count(page, 1);
+  await page.locator('shreddit-post div').evaluate(el => el.slot = 'text-body');
+  await count(page, 2);
+  await page.evaluate(() => {
+    history.pushState({}, '', '/r/test/comments/next2/another_post/');
+    document.querySelector('main').insertAdjacentHTML('afterbegin',
+      '<shreddit-post id="t3_next2"><h1 slot="title">Second title</h1><div slot="text-body"><p>Second post</p></div></shreddit-post>');
+  });
+  await page.locator('#t3_next2 p ' + output).waitFor();
+  await count(page, 2);
+  assert.equal(await page.locator('#t3_1hwv4cf ' + output).count(), 0);
+  assert.deepEqual((await sent(page)).sort(), ['First post', 'First title', 'Second post', 'Second title']);
+  await page.evaluate(() => history.back());
+  await page.locator('#t3_1hwv4cf p ' + output).waitFor();
+  await count(page, 2);
+  assert.equal(await page.locator('#t3_next2 ' + output).count(), 0);
+  assert.equal((await sent(page)).length, 4);
 });
 
 test('no prose means no requests until the main content arrives, including SPA replacements', async t => {

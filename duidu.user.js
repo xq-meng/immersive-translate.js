@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         对读 · 网页双语翻译
 // @namespace    urn:duidu:userscript
-// @version      0.4.0
+// @version      0.4.1
 // @description  只翻译网页正文，支持 Google 和 OpenAI 兼容接口。Alt+S 切换正文翻译，Alt+Q 切换当前段落。
 // @homepageURL  https://github.com/xq-meng/immersive-translate.js
 // @updateURL    https://raw.githubusercontent.com/xq-meng/immersive-translate.js/main/duidu.user.js
@@ -74,18 +74,24 @@
     'promo|newsletter|subscribe|cookie|popup|modal|widget',
   ].join('|') + ')(?:[^a-z0-9]|$)', 'i');
 
-  function extra(el) {
+  function extra(el, aboveMain = false) {
     if (el.matches(EXTRA)) return true;
     if (/^(see[-_ ]also|external[-_ ]links|further[-_ ]reading|references|feedback)$/i.test(el.getAttribute('aria-labelledby'))) return true;
-    const name = [el.matches('h1,h2,h3,h4,h5,h6') ? '' : el.id, el.getAttribute('class'), el.getAttribute('data-testid'), el.getAttribute('aria-label')]
+    // Layout wrappers often encode the state of a sibling nav or sidebar in their classes.
+    const classes = el.getAttribute('class') || '';
+    const name = [el.matches('h1,h2,h3,h4,h5,h6') ? '' : el.id,
+      aboveMain ? classes.replace(/[-_](?:nav|sidebar)\b/gi, '') : classes,
+      el.getAttribute('data-testid'), el.getAttribute('aria-label')]
       .join(' ').replace(/([a-z])([A-Z])/g, '$1-$2').replace(/\b(?:has|with|no)[-_]sidebar\b/gi, '');
     return EXTRA_NAME.test(name) || /^(评论区?|相关推荐|推荐阅读|侧边栏|目录|广告|分享)$/.test(el.getAttribute('aria-label'));
   }
 
   function allowed(el) {
     if (!el.isConnected || el.closest(EXCLUDED)) return false;
+    let aboveMain = false;
     for (let node = el; node && node !== document.body; node = node.parentElement) {
-      if (extra(node)) return false;
+      if (extra(node, aboveMain)) return false;
+      if (!aboveMain && node.matches('main,[role="main"]')) aboveMain = true;
     }
     return true;
   }
@@ -146,7 +152,22 @@
     return [...document.body.children].filter(el => el.matches('p,h1,h2,h3,blockquote,figure,ul,ol') && allowed(el));
   }
 
-  function mainRegions() {
+  const REDDIT = /^(?:(?:www|sh|new|m)\.)?reddit\.com$/.test(location.hostname);
+
+  function redditPostId() {
+    if (!REDDIT) return null;
+    const match = location.pathname.match(/^\/(?:r\/[^/]+\/|user\/[^/]+\/)?comments\/([a-z0-9]+)(?:\/|$)/i);
+    return match ? 't3_' + match[1].toLowerCase() : null;
+  }
+
+  function mainRegions(postId) {
+    if (postId) {
+      // The feed and recommendations can remain mounted while the post is loading.
+      const post = document.getElementById(postId);
+      const title = document.getElementById('post-title-' + postId) || post?.querySelector('h1[slot="title"]');
+      const body = document.getElementById(postId + '-post-rtjson-content') || post?.querySelector('[slot="text-body"]');
+      return [title, body].filter(el => el && allowed(el));
+    }
     const candidates = (root, selector) => [...root.querySelectorAll(selector)].filter(el =>
       allowed(el) && (visible(el) || getComputedStyle(el).display === 'contents'));
     const main = strongest(candidates(document.body, MAIN));
@@ -689,17 +710,20 @@
         subtree: true, childList: true, characterData: true,
         attributes: true, attributeOldValue: true,
         attributeFilter: ['hidden', 'open', 'aria-hidden', 'translate', 'contenteditable', 'role', 'class', 'id',
-          'aria-label', 'aria-labelledby', 'itemprop', 'data-testid'],
+          'aria-label', 'aria-labelledby', 'itemprop', 'data-testid', ...(REDDIT ? ['slot'] : [])],
       });
+      if (full && REDDIT) window.navigation?.addEventListener('currententrychange', () => this.changed([]),
+        { signal: this.controller.signal });
       if (full) this.selectContent();
     }
 
     inContent(el) {
-      return this.regions.some(root => root.contains(el)) && allowed(el);
+      return (!REDDIT || this.postId === redditPostId()) && this.regions.some(root => root.contains(el)) && allowed(el);
     }
 
     selectContent() {
-      const regions = mainRegions();
+      this.postId = redditPostId();
+      const regions = mainRegions(this.postId);
       if (regions.length === this.regions.length && regions.every((el, i) => el === this.regions[i])) return;
       this.regions = regions;
       this.viewport.disconnect();
@@ -714,10 +738,12 @@
     }
 
     changed(list) {
+      if (this.full && REDDIT && this.postId !== redditPostId()) this.roots.add(document.body);
       for (const m of list) {
         const el = m.target.nodeType === Node.ELEMENT_NODE ? m.target : m.target.parentElement;
         if (!el || el.closest(OWN)) continue;
         if (m.type === 'attributes' && ['class', 'id'].includes(m.attributeName) &&
+            !(this.postId && m.attributeName === 'id') &&
             !el.matches(LANDMARK) && !this.regions.includes(el) && !extra(el) &&
             !EXTRA_NAME.test(m.oldValue || '')) continue;
         if (m.type === 'childList') {
