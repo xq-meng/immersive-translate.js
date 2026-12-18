@@ -2,7 +2,7 @@
 // @name         沉浸式翻译
 // @name:en      Immersive Translate
 // @namespace    urn:duidu:userscript
-// @version      0.5.1
+// @version      0.6.0
 // @description  只翻译网页正文，支持 Google 和 OpenAI 兼容接口。Alt+S 切换正文翻译，Alt+Q 切换当前段落。
 // @homepageURL  https://github.com/xq-meng/immersive-translate.js
 // @updateURL    https://raw.githubusercontent.com/xq-meng/immersive-translate.js/main/duidu.user.js
@@ -14,6 +14,7 @@
 // @sandbox      DOM
 // @grant        GM_xmlhttpRequest
 // @grant        GM_registerMenuCommand
+// @grant        GM_openInTab
 // @grant        GM_getValue
 // @grant        GM_setValue
 // @connect      translate.googleapis.com
@@ -632,8 +633,8 @@
     }
   }
 
-  function styleText(node) {
-    const line = style === 'line', tint = style === 'tint';
+  function styleText(node, mode) {
+    const line = mode === 'line', tint = mode === 'tint';
     const heading = node.parentElement?.matches('h1,h2,h3,h4,h5,h6');
     node.style.cssText = [
       'display:block!important', 'margin:.38em 0 .16em', 'font:inherit',
@@ -654,7 +655,7 @@
     node.dir = 'auto';
     node.textContent = value.replace(/⟦\s*(\d+)\s*⟧/g, (match, id) => part.literals[id - 1] ?? match);
     part.end.after(node);
-    styleText(node);
+    styleText(node, style);
     return node;
   }
 
@@ -676,6 +677,7 @@
       this.manual = new Set();
       this.exceptions = new Set();
       this.records = new Map();
+      this.work = new Set();
       this.batches = new BatchQueue(this.controller.signal);
       this.dirty = new Set();
       this.roots = new Set();
@@ -776,6 +778,7 @@
       const record = this.records.get(el);
       if (!record) return;
       this.records.delete(el);
+      this.work.delete(record);
       for (const node of record.nodes) node.remove();
     }
 
@@ -801,6 +804,7 @@
     }
 
     async run(record) {
+      this.work.add(record);
       const { el, parts } = record;
       const current = () => session === this && this.records.get(el) === record &&
         (this.manual.has(el) ? el.isConnected : this.inContent(el));
@@ -837,6 +841,7 @@
     }
 
     stop() {
+      removeProgress();
       this.changes.disconnect();
       this.viewport.disconnect();
       clearTimeout(this.timer);
@@ -893,8 +898,69 @@
     updateUI();
   }
 
-  let toggleMenuId, toggleMenuLabel;
-  let settingsPage = null, painting = false;
+  // Count only the current run of queued blocks. A later scroll starts a new run.
+  let progress, hideTimer;
+
+  function removeProgress() {
+    clearTimeout(hideTimer);
+    hideTimer = null;
+    progress?.host.remove();
+    progress = null;
+  }
+
+  function paintProgress() {
+    const work = session?.work;
+    if (!work?.size) {
+      if (!hideTimer) removeProgress();
+      return;
+    }
+    clearTimeout(hideTimer);
+    hideTimer = null;
+    let done = 0, errors = 0;
+    for (const record of work) {
+      if (record.state === 'done') done++;
+      if (record.state === 'error') errors++;
+    }
+    const total = work.size, finished = done + errors === total;
+    if (finished) work.clear();
+    if (!progress) {
+      if (finished && !errors) return;
+      const host = document.createElement('div');
+      host.dataset.duiduUi = 'progress';
+      host.translate = false;
+      host.setAttribute('role', 'progressbar');
+      host.setAttribute('aria-label', '翻译进度');
+      host.setAttribute('aria-valuemin', '0');
+      host.style.cssText = 'all:initial!important;display:block!important;position:fixed!important;inset:0 0 auto!important;' +
+        'height:4px!important;pointer-events:none!important;z-index:2147483647!important;overflow:hidden!important;' +
+        'background:rgba(16,148,125,.17)!important';
+      const fill = document.createElement('div');
+      const motion = !matchMedia('(prefers-reduced-motion: reduce)').matches;
+      fill.style.cssText = 'height:100%;transform-origin:left;transform:scaleX(0);background:linear-gradient(90deg,#087b68,#26d4ad)';
+      if (motion) fill.style.transition = 'transform 160ms ease-out';
+      host.attachShadow({mode:'closed'}).append(fill);
+      document.documentElement.append(host);
+      progress = {host, fill, motion};
+    }
+    const {host, fill, motion} = progress;
+    host.setAttribute('aria-valuemax', total);
+    host.setAttribute('aria-valuenow', done);
+    host.setAttribute('aria-valuetext', '已译 ' + done + ' / ' + total + ' 段' + (errors ? '，失败 ' + errors + ' 段' : ''));
+    if (!done && !finished && motion) {
+      progress.waiting ??= fill.animate([
+        {transform:'translateX(-20%) scaleX(.2)'}, {transform:'translateX(100%) scaleX(.2)'},
+      ], {duration:1250, iterations:Infinity, easing:'ease-in-out'});
+    } else {
+      progress.waiting?.cancel();
+      progress.waiting = null;
+      fill.style.transform = 'scaleX(' + done / total + ')';
+    }
+    host.style.setProperty('background', errors ? '#e8a03c99' : '#10947d2b', 'important');
+    if (finished) hideTimer = setTimeout(removeProgress, errors ? 1000 : 360);
+  }
+
+  let toggleMenuId, toggleMenuLabel, painting = false;
+  const settingsTabs = new Set();
 
   function updateUI() {
     // Reuse the same command so its position stays fixed while translating.
@@ -903,30 +969,33 @@
       toggleMenuId = GM_registerMenuCommand(label, togglePage, toggleMenuId == null ? undefined : {id:toggleMenuId});
       toggleMenuLabel = label;
     }
-    if (!settingsPage || painting) return;
+    if (painting) return;
     painting = true;
     queueMicrotask(() => {
       painting = false;
-      settingsPage?.paint();
+      paintProgress();
+      if (settingsTabs.size) {
+        const status = readingStatus();
+        for (const tab of settingsTabs) tab.send('status', status);
+      }
     });
   }
 
   const settingsCSS = `
-    :host, :root {
+    :root {
       color-scheme:light dark;
       --bg:#f5f7f8; --paper:#fff; --ink:#18292d; --soft:#596e75; --border:#dce4e5;
       --wash:#f1f5f5; --green:#087563; --tint:#e6f5f0; --error:#ad3b29;
     }
     @media (prefers-color-scheme: dark) {
-      :host, :root {
+      :root {
         --bg:#101719; --paper:#182225; --ink:#f0f6f6; --soft:#a6babf; --border:#304247;
         --wash:#223134; --green:#76dbc3; --tint:#1a3c35; --error:#ffa392;
       }
     }
     * {box-sizing:border-box}
     [hidden], .feedback:empty {display:none!important}
-    body, dialog {margin:0; padding:0; background:var(--bg); color:var(--ink)}
-    dialog {border:0; width:100vw; height:100dvh; max-width:none; max-height:none; overflow:auto; overscroll-behavior:contain}
+    body {margin:0; padding:0; background:var(--bg); color:var(--ink)}
     .ui {font:15px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;
       text-align:left; direction:ltr; color:var(--ink); letter-spacing:normal; min-height:100dvh}
     h1,h2,p {margin:0}
@@ -1009,45 +1078,133 @@
     }
   `;
 
+  function readingStatus() {
+    let done = 0, queued = 0, errors = 0, lastError;
+    if (session) for (const r of session.records.values()) {
+      if (r.state === 'error') { errors++; lastError = r.error; }
+      if (r.state === 'queued') queued++;
+      if (r.state === 'done') done += r.nodes.length;
+    }
+    const text = !session ? '当前页面未开启翻译' : queued ? '翻译中 · 已译 ' + done + ' 段' :
+      errors ? errors + ' 段失败' : done ? '已译 ' + done + ' 段' :
+        session.full && !session.regions.length ? '未识别到正文' : '暂无可译内容';
+    return {text, failure:errors ? (paused || lastError) + ' · 点此重试' : ''};
+  }
+
+  // The tab contains only the local view code. Keep stored keys and GM calls in
+  // the userscript, and give every new tab its own unguessable channel.
   function openSettings() {
-    if (settingsPage) {
-      if (settingsPage.focus()) return;
-      settingsPage.close();
+    const name = 'immersive-' + crypto.getRandomValues(new Uint32Array(4)).join('-');
+    const channel = new BroadcastChannel(name);
+    const html = `<!doctype html><html lang="zh-CN"><meta charset="utf-8">
+      <meta name="viewport" content="width=device-width,initial-scale=1">
+      <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+      <title>设置 · 沉浸式翻译</title><style>${settingsCSS}</style>
+      <body><script>(${settingsView})('${name}',${endpoint},${styleText})</script></body></html>`;
+    const url = URL.createObjectURL(new Blob([html], {type:'text/html;charset=utf-8'}));
+    const tab = GM_openInTab(url, {active:true, insert:true, setParent:true});
+    let probe, savedApi, ready = false, revision = 0;
+    const connection = {send, sync};
+    settingsTabs.add(connection);
+
+    function send(type, data) {
+      if (ready) channel.postMessage({type, data});
     }
-    // Keep all settings local. No credentials or site URL in the address bar.
-    let tab;
-    try { tab = window.open('about:blank', '_blank'); } catch { /* Use the in-page document below. */ }
-    if (tab) tab.opener = null;
-    const win = tab || window;
-    const doc = win.document;
-    let host, modal, root;
-    if (tab) {
-      doc.title = '设置 · 沉浸式翻译';
-      doc.documentElement.lang = 'zh-CN';
-      const viewport = doc.createElement('meta');
-      viewport.name = 'viewport';
-      viewport.content = 'width=device-width, initial-scale=1';
-      doc.head.append(viewport);
-      root = doc;
-    } else {
-      // Browsers may block a new tab opened from an extension menu.
-      host = doc.createElement('div');
-      host.dataset.duiduUi = '';
-      host.translate = false;
-      root = host.attachShadow({mode:'closed'});
-      modal = doc.createElement('dialog');
-      modal.setAttribute('aria-label', '沉浸式翻译设置');
-      root.append(modal);
-      doc.documentElement.append(host);
+    function sync(resetService = false, force = false) {
+      if (!ready) return;
+      if (resetService) { savedApi = GM_getValue('api', null); revision++; }
+      send('preferences', {
+        style, target, auto, resetService, force, revision, enabled:!!activeApi() && !!savedApi,
+        saved:savedApi && {base:savedApi.base, model:savedApi.model, hasKey:!!savedApi.key},
+      });
     }
-    if ('adoptedStyleSheets' in root && win.CSSStyleSheet?.prototype.replaceSync) {
-      const sheet = new win.CSSStyleSheet();
-      sheet.replaceSync(settingsCSS);
-      root.adoptedStyleSheets = [sheet];
-    } else {
-      make(tab ? doc.head : root, 'style', '', settingsCSS);
+    function dispose() {
+      if (!settingsTabs.delete(connection)) return;
+      ready = false;
+      probe?.abort();
+      channel.close();
+      URL.revokeObjectURL(url);
+      window.removeEventListener('pagehide', close);
+    }
+    function close() {
+      dispose();
+      if (!tab.closed) tab.close();
+    }
+    tab.onclose = dispose;
+    window.addEventListener('pagehide', close, {once:true});
+
+    function draft(data) {
+      const current = GM_getValue('api', null);
+      if (data.revision !== revision || current?.key !== savedApi?.key || current?.base !== savedApi?.base || current?.model !== savedApi?.model)
+        throw new Error('配置已在其他页面更新，请重新打开设置');
+      const dest = endpoint(data.base);
+      const key = data.key ?? savedApi?.key ?? '';
+      if (key && dest !== (data.key == null ? endpoint(savedApi.base) : data.keyEndpoint))
+        throw new Error('接口已改变，请重新填入或清除密钥');
+      if (!data.model) throw new Error('请填写模型名称');
+      return {base:data.base, model:data.model, key};
     }
 
+    channel.onmessage = async ({data:{type, data}}) => {
+      if (type === 'ready' && !ready) {
+        ready = true;
+        URL.revokeObjectURL(url);
+        send('init', {host:location.host, languages, styles});
+        sync(true);
+        send('status', readingStatus());
+        return;
+      }
+      if (type === 'close') return close();
+      if (type === 'detach') return dispose();
+      if (type === 'retry') return session?.retry();
+      if (type === 'cancel') return probe?.abort();
+      if (type === 'probe') {
+        probe?.abort();
+        const controller = probe = new AbortController();
+        try {
+          await request('Hello, world!', target, controller.signal, draft(data), {probe:true});
+          if (!controller.signal.aborted) send('result', {message:'连接成功，已收到模型回复'});
+        } catch (error) {
+          if (!controller.signal.aborted) send('result', {error:error.message});
+        } finally {
+          if (probe === controller) probe = null;
+        }
+        return;
+      }
+
+      if (type === 'style' && Object.hasOwn(styles, data)) {
+        style = data;
+        GM_setValue('style', style);
+        if (session) for (const r of session.records.values()) r.nodes.forEach(node => styleText(node, style));
+      } else if (type === 'target' && Object.hasOwn(languages, data)) {
+        target = data;
+        GM_setValue('target', target);
+        restartReading();
+      } else if (type === 'auto') {
+        auto = !!data;
+        GM_setValue(siteKey(), auto);
+        if (auto && !session?.full) setPage(true);
+      } else if (type === 'provider' && ['google','openai'].includes(data)) {
+        switchProvider(data);
+      } else if (type === 'save') {
+        try { switchProvider('openai', draft(data)); }
+        catch (error) { return send('result', {error:error.message}); }
+      } else return;
+      for (const item of settingsTabs) item.sync(type === 'save' || type === 'provider', item === connection);
+      if (type === 'save') send('result', {message:'已保存并启用 OpenAI 兼容服务'});
+    };
+  }
+
+  // This function runs in the new tab, without access to the reader's DOM or GM APIs.
+  function settingsView(name, endpoint, styleText) {
+    const doc = document;
+    const channel = new BroadcastChannel(name);
+    const send = (type, data) => channel.postMessage({type, data});
+    let saved, target, style, enabled;
+    let draftKey, keyEndpoint = '', dirty = false;
+    const closing = () => send('close');
+    window.addEventListener('pagehide', () => send('detach'), {once:true});
+    doc.addEventListener('keydown', e => { if (e.key === 'Escape') closing(); });
     function make(parent, tag, className = '', text = '') {
       const el = doc.createElement(tag);
       el.className = className;
@@ -1073,7 +1230,7 @@
       return section;
     }
 
-    const ui = make(modal || doc.body, 'div', 'ui');
+    const ui = make(doc.body, 'div', 'ui');
     ui.lang = 'zh-CN';
     ui.translate = false;
     const banner = make(make(ui, 'header'), 'div', 'wrap');
@@ -1128,8 +1285,6 @@
     make(langs, 'span', '', '目标语言');
     const select = make(langs, 'select');
     select.setAttribute('aria-label', '目标语言');
-    for (const [key, name] of Object.entries(languages)) make(select, 'option', '', name).value = key;
-    select.value = target;
     const modes = make(reading, 'div', 'row modes');
     make(modes, 'span', '', '译文样式');
     const choices = make(modes, 'div', 'choices');
@@ -1144,17 +1299,16 @@
     };
 
     const site = card(right, '当前网站', 'M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0M3 12h18M12 3c-5 5-5 13 0 18 5-5 5-13 0-18');
-    make(site, 'div', 'origin', location.host);
+    const origin = make(site, 'div', 'origin');
     const toggle = make(site, 'label', 'row');
     make(toggle, 'span', '', '自动翻译正文');
     const checkbox = make(toggle, 'input', 'switch');
     checkbox.type = 'checkbox';
-    checkbox.checked = auto;
     const autoHint = make(site, 'p', 'notice');
     const status = make(site, 'div', 'status');
     status.setAttribute('role', 'status');
     const failure = make(site, 'button', 'failure');
-    failure.onclick = () => session?.retry();
+    failure.onclick = () => send('retry');
     const keys = card(right, '快捷键', 'M4 5h16q2 0 2 2v10q0 2-2 2H4q-2 0-2-2V7q0-2 2-2M6 9h.2m3.8 0h.2m3.8 0h.2m3.8 0h.2M6 12h.2m3.8 0h.2m3.8 0h.2m3.8 0h.2M8 15h8');
     for (const [label, key] of [['翻译正文 / 恢复原文','S'], ['切换指针所在段落','Q']]) {
       const row = make(keys, 'div', 'row');
@@ -1165,177 +1319,118 @@
     }
 
     function preferences() {
+      select.value = target;
       for (const btn of choices.children) btn.setAttribute('aria-pressed', String(btn.dataset.style === style));
       original.textContent = examples[target === 'en' ? 'zh-CN' : 'en'];
       preview.textContent = examples[target];
       preview.lang = target;
-      styleText(preview);
+      styleText(preview, style);
     }
-    for (const [key, name] of Object.entries(styles)) {
-      const btn = make(choices, 'button', '', name);
-      btn.dataset.style = key;
-      btn.onclick = () => {
-        style = key;
-        GM_setValue('style', style);
-        if (session) for (const r of session.records.values()) r.nodes.forEach(styleText);
-        preferences();
-      };
-    }
-    select.onchange = () => {
-      target = select.value;
-      GM_setValue('target', target);
-      preferences();
-      restartReading();
-    };
-    checkbox.onchange = () => {
-      auto = checkbox.checked;
-      GM_setValue(siteKey(), auto);
-      if (auto && !session?.full) setPage(true);
-    };
-
-    let draftKey = '', keyEndpoint = '', probe, savedApi;
 
     function report(message = '', error = false) {
       feedback.classList.toggle('error', error);
       feedback.textContent = message;
     }
-
     function cancelTest() {
-      probe?.abort();
-      probe = null;
+      if (test.disabled) send('cancel');
       test.disabled = false;
       test.textContent = '测试连接';
       report();
     }
-
-    function setKey(value, url = '', saved = false) {
+    function setKey(value, url = '') {
       cancelTest();
       draftKey = value;
       keyEndpoint = url;
-      keyState.textContent = value ? (saved ? '已设置' : '待保存') : '未设置';
-      enterKey.textContent = value ? '更换' : '填入';
-      clearKey.hidden = !value;
+      const present = value === undefined ? saved?.hasKey : !!value;
+      keyState.textContent = present ? (value === undefined ? '已设置' : '待保存') : '未设置';
+      enterKey.textContent = present ? '更换' : '填入';
+      clearKey.hidden = !present;
     }
-
     function showService(showApi) {
+      dirty = false;
       editor.hidden = !showApi;
-      edit.hidden = showApi || !GM_getValue('api', null);
+      edit.hidden = showApi || !saved;
       google.setAttribute('aria-pressed', String(!showApi));
       openai.setAttribute('aria-pressed', String(showApi));
-      savedApi = showApi ? GM_getValue('api', null) : null;
-      base.value = savedApi?.base || 'https://api.openai.com/v1';
-      model.value = savedApi?.model || '';
-      setKey(savedApi?.key || '', savedApi ? endpoint(savedApi.base) : '', true);
+      base.value = saved?.base || 'https://api.openai.com/v1';
+      model.value = saved?.model || '';
+      setKey(undefined);
       notice.textContent = !showApi ? '无需密钥。待译文字会发送至 Google 翻译。' :
-        activeApi() ? '正在使用 ' + api.model + ' · ' + new URL(api.base).host : '填写下方配置，保存后启用。';
-      checkbox.checked = auto = GM_getValue(siteKey(), false);
-      checkbox.disabled = showApi && !activeApi();
+        enabled ? '正在使用 ' + saved.model + ' · ' + new URL(saved.base).host : '填写下方配置，保存后启用。';
+      checkbox.disabled = showApi && !enabled;
       autoHint.textContent = checkbox.disabled ? '请先保存并启用翻译服务。' :
-        '开启后，访问本站时会自动将正文发送至 ' + (activeApi() ? new URL(api.base).host : 'Google 翻译') + '。';
+        '开启后，访问本站时会自动将正文发送至 ' + (enabled ? new URL(saved.base).host : 'Google 翻译') + '。';
     }
 
-    function draft() {
-      const url = endpoint(base.value.trim());
-      if (draftKey && url !== keyEndpoint) throw new Error('接口已改变，请重新填入或清除密钥');
-      if (!model.value.trim()) throw new Error('请填写模型名称');
-      const current = GM_getValue('api', null);
-      if (current?.key !== savedApi?.key || current?.base !== savedApi?.base || current?.model !== savedApi?.model)
-        throw new Error('配置已在其他页面更新，请重新打开设置');
-      return { base: base.value.trim(), model: model.value.trim(), key: draftKey };
-    }
-
-    base.oninput = model.oninput = cancelTest;
-    clearKey.onclick = () => setKey('');
+    select.onchange = () => send('target', select.value);
+    checkbox.onchange = () => send('auto', checkbox.checked);
+    base.oninput = model.oninput = () => { dirty = true; cancelTest(); };
+    clearKey.onclick = () => { dirty = true; setKey(''); };
     enterKey.onclick = () => {
       try {
         const url = endpoint(base.value.trim());
-        const value = win.prompt('请确认接收密钥的地址：\n' + url + '\n\n粘贴 API Key（输入时可见）。无需填写 Bearer 前缀。');
+        const value = window.prompt('请确认接收密钥的地址：\n' + url + '\n\n粘贴 API Key（输入时可见）。无需填写 Bearer 前缀。');
         if (value === null) return;
         const key = value.trim().replace(/^Bearer\s+/i, '');
         if (!/^[!-~]+$/.test(key)) return report('请填写有效的 API Key', true);
+        dirty = true;
         setKey(key, url);
       } catch (error) { report(error.message, true); }
     };
-    test.onclick = async () => {
-      const controller = new AbortController();
-      try {
-        const config = draft();
-        probe = controller;
-        report();
-        test.disabled = true;
-        test.textContent = '测试中…';
-        await request('Hello, world!', target, controller.signal, config, {probe:true});
-        if (!controller.signal.aborted) report('连接成功，已收到模型回复');
-      } catch (error) {
-        if (!controller.signal.aborted) report(error.message, true);
-      } finally {
-        if (probe === controller) {
-          probe = null;
-          test.disabled = false;
-          test.textContent = '测试连接';
-        }
-      }
+    const draft = () => ({base:base.value.trim(), model:model.value.trim(), key:draftKey, keyEndpoint, revision});
+    test.onclick = () => {
+      report();
+      test.disabled = true;
+      test.textContent = '测试中…';
+      send('probe', draft());
     };
     save.onclick = () => {
-      try {
-        switchProvider('openai', draft());
-        showService(true);
-        report('已保存并启用 OpenAI 兼容服务');
-      } catch (error) { report(error.message, true); }
+      cancelTest();
+      send('save', draft());
     };
-    google.onclick = () => { switchProvider('google'); showService(false); };
+    google.onclick = () => send('provider', 'google');
     openai.onclick = () => {
       if (!editor.hidden) return;
-      if (GM_getValue('api', null)) switchProvider('openai');
-      showService(true);
+      if (saved) send('provider', 'openai');
+      else showService(true);
     };
-
-    function paint() {
-      let done = 0, queued = 0, errors = 0, lastError;
-      if (session) for (const r of session.records.values()) {
-        if (r.state === 'error') { errors++; lastError = r.error; }
-        if (r.state === 'queued') queued++;
-        if (r.state === 'done') done += r.nodes.length;
+    close.onclick = closing;
+    let revision;
+    channel.onmessage = ({data:{type, data}}) => {
+      if (type === 'init') {
+        origin.textContent = data.host;
+        for (const [key, name] of Object.entries(data.languages)) make(select, 'option', '', name).value = key;
+        for (const [key, name] of Object.entries(data.styles)) {
+          const btn = make(choices, 'button', '', name);
+          btn.dataset.style = key;
+          btn.onclick = () => send('style', key);
+        }
+      } else if (type === 'preferences') {
+        ({style, target, enabled} = data);
+        preferences();
+        checkbox.checked = data.auto;
+        if (data.resetService) {
+          saved = data.saved;
+          if (dirty && !data.force) {
+            cancelTest();
+            checkbox.disabled = true;
+            report('其他设置页已切换或更新服务，请重新打开设置后再编辑。', true);
+            return;
+          }
+          revision = data.revision;
+          showService(enabled);
+        }
+      } else if (type === 'result') {
+        test.disabled = false;
+        test.textContent = '测试连接';
+        report(data.error || data.message, !!data.error);
+      } else if (type === 'status') {
+        status.textContent = data.text;
+        failure.hidden = !data.failure;
+        failure.textContent = data.failure;
       }
-      status.textContent = !session ? '当前页面未开启翻译' : queued ? '翻译中 · 已译 ' + done + ' 段' :
-        errors ? errors + ' 段失败' : done ? '已译 ' + done + ' 段' :
-          session.full && !session.regions.length ? '未识别到正文' : '暂无可译内容';
-      failure.hidden = !errors;
-      failure.textContent = errors ? (paused || lastError) + ' · 点此重试' : '';
-    }
-
-    function dispose() {
-      if (settingsPage?.close !== leave) return;
-      settingsPage = null;
-      window.removeEventListener('pagehide', leave);
-      cancelTest();
-      host?.remove();
-      draftKey = '';
-    }
-    function leave() {
-      dispose();
-      if (tab && !tab.closed) tab.close();
-    }
-    function focus() {
-      if (tab?.closed || !ui.isConnected) return false;
-      win.focus();
-      return true;
-    }
-    settingsPage = {paint, focus, close:leave};
-    close.onclick = leave;
-    if (tab) {
-      tab.addEventListener('pagehide', dispose, {once:true});
-      doc.addEventListener('keydown', event => {
-        if (event.key === 'Escape') leave();
-      });
-    } else {
-      modal.oncancel = leave;
-      modal.showModal();
-    }
-    window.addEventListener('pagehide', leave, {once:true});
-    preferences();
-    showService(!!activeApi());
-    paint();
+    };
+    send('ready');
   }
 
   const togglePage = () => setPage(!session);

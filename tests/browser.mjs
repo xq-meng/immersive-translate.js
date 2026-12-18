@@ -51,15 +51,27 @@ async function setup(t, html, settings = {}, url = 'https://reader.test/article'
       setTimeout(() => options.onload({ responseText, status }), window.delay || 10);
       return { abort() { info.aborted = true; options.onabort(); } };
     };
-    // Inspect the fallback used when the browser blocks new tabs.
-    const attach = Element.prototype.attachShadow;
-    Element.prototype.attachShadow = function () { return attach.call(this, { mode: 'open' }); };
+    // Emulate the extension's tab handle separately from the site's popup API.
+    const newTab = window.open.bind(window);
+    window.GM_openInTab = (url, options) => {
+      if (!options.active) throw new Error('Expected an active tab');
+      const tab = newTab(url, '_blank');
+      tab.opener = null;
+      const handle = {close: () => tab.close(), get closed() {return tab.closed;}};
+      const timer = setInterval(() => {
+        if (!tab.closed) return;
+        clearInterval(timer);
+        handle.onclose?.();
+      }, 40);
+      return handle;
+    };
   }, settings);
   await page.addScriptTag({ content: code });
   return page;
 }
 
 const output = '[data-duidu-text]';
+const progress = '[data-duidu-ui="progress"][role="progressbar"]';
 const toggle = page => page.keyboard.press('Alt+s');
 const count = (page, n) => page.waitForFunction(([sel, n]) => document.querySelectorAll(sel).length === n, [output, n]);
 const sent = page => page.evaluate(() => calls.flatMap(c => c.items));
@@ -72,23 +84,29 @@ async function openSettings(page) {
   const prefs = await opened;
   prefs.setDefaultTimeout(4500);
   await prefs.getByRole('heading', {name:'翻译设置'}).waitFor();
+  await prefs.locator('.origin').filter({hasText:new URL(page.url()).host}).waitFor();
   return prefs;
 }
 
-test('two commands, no floating controls, and a reusable local settings tab', async t => {
+test('two commands, no floating controls, and a new local tab for every settings request', async t => {
   const page = await setup(t, '<article><p>Test article</p></article>', {button:true, style:'tint', target:'fr'});
   assert.match(code, /@name\s+沉浸式翻译\n/);
   assert.match(code, /@name:en\s+Immersive Translate\n/);
   assert.deepEqual(await menuLabels(page), ['翻译正文','打开设置']);
   const prefs = await openSettings(page);
   assert.equal(await prefs.title(), '设置 · 沉浸式翻译');
-  assert.equal(prefs.url(), 'about:blank');
+  assert.match(prefs.url(), /^blob:/);
   assert.equal(await prefs.evaluate(() => window.opener === null), true);
   assert.equal(await prefs.locator('select').inputValue(), 'fr');
   assert.equal(await prefs.locator('[data-style=tint]').getAttribute('aria-pressed'), 'true');
   assert.equal(await prefs.locator('.origin').innerText(), 'reader.test');
-  await menuSettings(page);
-  assert.equal(page.context().pages().length, 2);
+  const second = await openSettings(page);
+  assert.notEqual(second.url(), prefs.url());
+  assert.equal(page.context().pages().length, 3);
+  await second.locator('select').selectOption('ja');
+  await prefs.waitForFunction(() => document.querySelector('select').value === 'ja');
+  await second.close();
+  assert.equal(prefs.isClosed(), false);
   assert.equal(await page.locator('[data-duidu-ui],button,dialog').count(), 0);
   assert.deepEqual(await sent(page), []);
   await menuToggle(page);
@@ -162,20 +180,59 @@ test('closing the settings tab cancels a probe and never saves a draft', async t
   assert.equal(await button(next,'Google 翻译').getAttribute('aria-pressed'), 'true');
 });
 
-test('popup blocking uses a full-page fallback and leaves the reader untouched after closing', async t => {
+test('a blocked window.open still uses a dedicated tab and never replaces the article', async t => {
   const page = await setup(t, '<article><p>Original text</p></article>');
-  await page.evaluate(() => {window.open = () => null;});
-  await menuSettings(page);
-  const dialog = page.locator('dialog');
-  await dialog.waitFor();
-  assert.equal(await dialog.evaluate(el => el.clientWidth), 1024);
-  await dialog.locator('select').selectOption('de');
-  await page.keyboard.press('Escape');
-  await page.locator('[data-duidu-ui]').waitFor({state:'detached'});
+  await page.evaluate(() => {window.open = () => {throw Error('Popup blocked');};});
+  const before = await page.content();
+  const prefs = await openSettings(page);
+  assert.equal(await page.content(), before);
+  await prefs.locator('select').selectOption('de');
+  await page.waitForFunction(() => settings.target === 'de');
+  await prefs.close();
   assert.deepEqual(await sent(page), []);
   await menuToggle(page);
   await page.locator(output+'[lang=de]').waitFor();
   assert.deepEqual(await sent(page), ['Original text']);
+});
+
+test('progress covers only the current work, restarts on scroll and clears on restore', async t => {
+  const page = await setup(t, '<article><p>First text</p><p style="margin-top:3900px">Later text</p></article>');
+  const bar = page.locator(progress);
+  assert.equal(await bar.count(), 0);
+  await page.emulateMedia({reducedMotion:'reduce'});
+  await page.evaluate(() => window.delay = 450);
+  await toggle(page);
+  await bar.waitFor();
+  assert.equal(await bar.getAttribute('aria-valuemax'), '1');
+  assert.equal(await bar.getAttribute('aria-valuenow'), '0');
+  await count(page,1);
+  await bar.waitFor({state:'detached'});
+  await page.locator('p').last().scrollIntoViewIfNeeded();
+  await page.waitForFunction(() => calls.length === 2);
+  await bar.waitFor();
+  assert.equal(await bar.getAttribute('aria-valuemax'), '1');
+  assert.equal(await bar.getAttribute('aria-valuenow'), '0');
+  await toggle(page);
+  assert.equal(await bar.count(), 0);
+  await page.waitForTimeout(500);
+  assert.equal(await bar.count(), 0);
+  assert.deepEqual(await sent(page), ['First text','Later text']);
+});
+
+test('failed work clears its bar, and a manual retry reports progress again', async t => {
+  const page = await setup(t, '<p>Try this again</p>');
+  const prefs = await openSettings(page);
+  const bar = page.locator(progress);
+  await page.evaluate(() => window.statusCode = 429);
+  await toggle(page);
+  await prefs.locator('.failure').waitFor();
+  assert.match(await bar.getAttribute('aria-valuetext'), /失败 1 段/);
+  await bar.waitFor({state:'detached'});
+  await page.evaluate(() => {window.statusCode = 200;window.delay = 360;});
+  await prefs.locator('.failure').click();
+  await bar.waitFor();
+  await count(page,1);
+  await bar.waitFor({state:'detached'});
 });
 
 test('manual start, exclusions, deduplication, safe rendering and exact restore', async t => {
@@ -304,6 +361,22 @@ test('repo layout skips file links and toolbar labels while keeping README prose
 
 const button = (page, name) => page.getByRole('button', { name, exact: true });
 const api = { base: 'https://translate.test/v1/', model: 'test-model', key: 'dummy-key' };
+
+test('sibling settings tabs keep unsaved drafts without restoring stale credentials', async t => {
+  const page = await setup(t, '<p>Sample text</p>', {provider:'openai',api});
+  const a = await openSettings(page);
+  const b = await openSettings(page);
+  assert.ok(!(await a.content()).includes(api.key));
+  await a.getByLabel('模型名称').fill('draft-model');
+  await button(b, '清除').click();
+  await button(b, '保存并启用').click();
+  await a.locator('.feedback.error').waitFor();
+  assert.equal(await a.getByLabel('模型名称').inputValue(), 'draft-model');
+  await button(a, '保存并启用').click();
+  await a.getByText(/配置已在其他页面更新/).waitFor();
+  assert.deepEqual(await page.evaluate(() => settings.api), {...api,key:''});
+  assert.deepEqual(await sent(page), []);
+});
 
 async function enterApi(page, config = api) {
   await page.getByLabel('Base URL').fill(config.base);
@@ -693,6 +766,11 @@ test('streamed JSON lines survive split UTF-8, arbitrary chunk boundaries, and o
   await page.evaluate(() => { emit('{"id":2,"te'); emit('xt":"第二段"}\n'); });
   await count(page,1);
   assert.equal(await page.locator('p').nth(1).locator(output).innerText(),'第二段');
+  const bar = page.locator(progress);
+  assert.equal(await bar.getAttribute('aria-valuemax'), '3');
+  assert.equal(await bar.getAttribute('aria-valuenow'), '1');
+  assert.deepEqual(await bar.boundingBox(), {x:0,y:0,width:1024,height:4});
+  assert.equal(await bar.evaluate(el => getComputedStyle(el).pointerEvents), 'none');
   await page.evaluate(() => {
     emit('{"id":3,"text":"第三段"}\n{"id":1,"text":"第一段"}');
     end();
@@ -703,6 +781,7 @@ test('streamed JSON lines survive split UTF-8, arbitrary chunk boundaries, and o
   assert.equal(log.length,1);
   assert.equal(log[0].stream,true);
   assert.deepEqual(JSON.parse(log[0].messages[1].content).map(p => p.id),[1,2,3]);
+  await bar.waitFor({state:'detached'});
 });
 
 test('one missing ID uses one single request, unrelated IDs are ignored', async t => {
