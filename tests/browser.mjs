@@ -35,13 +35,16 @@ async function setup(t, html, settings = {}) {
       const body = options.headers['Content-Type'] === 'application/json' ? JSON.parse(options.data) : null;
       const text = body ? body.messages[1].content : new URLSearchParams(options.data).get('q');
       const lang = new URL(options.url).searchParams.get('tl');
+      const batch = body && body.messages[0].content.includes('JSON array');
+      const items = batch ? JSON.parse(text).map(row => row.text) : body ? [text] : text.split(/\n⟦P\d+⟧\n/);
       const { url, method, headers, anonymous, redirect } = options;
-      const info = { text, lang, aborted: false, body, url, method, headers, anonymous, redirect };
+      const info = { text, items, lang, aborted: false, body, url, method, headers, anonymous, redirect };
       calls.push(info);
       const status = window.statusCode || 200;
+      const content = batch ? JSON.stringify(items.map((t,i) => ({id:i+1,text:body.model+' '+t}))) : body?.model+' '+text;
       const responseText = window.reply ?? JSON.stringify(body
-        ? { choices: [{ message: { content: body.model + ' ' + text } }] }
-        : [[[lang + ' ' + text, text]]]);
+        ? { choices: [{ message: { content } }] }
+        : [[[items.map((t,i) => (i ? '\n⟦P'+i+'⟧\n' : '')+lang+' '+t).join(''), text]]]);
       setTimeout(() => options.onload({ responseText, status }), window.delay || 10);
       return { abort() { info.aborted = true; options.onabort(); } };
     };
@@ -56,7 +59,7 @@ async function setup(t, html, settings = {}) {
 const output = '[data-duidu-text]';
 const toggle = page => page.keyboard.press('Alt+s');
 const count = (page, n) => page.waitForFunction(([sel, n]) => document.querySelectorAll(sel).length === n, [output, n]);
-const sent = page => page.evaluate(() => calls.map(c => c.text));
+const sent = page => page.evaluate(() => calls.flatMap(c => c.items));
 
 test('manual start, exclusions, deduplication, safe rendering and exact restore', async t => {
   const page = await setup(t, `
@@ -291,7 +294,7 @@ test('API errors never fall back to Google or expose response bodies, retry work
   assert.doesNotMatch(await page.locator('.ui').innerText(), /private details/);
   await page.evaluate(() => window.statusCode = 200);
   await page.locator('.failure').click();
-  await page.locator('.failure').filter({hasText:'Chat Completions'}).waitFor();
+  await page.locator('.failure').filter({hasText:'模型服务返回错误'}).waitFor();
   await page.evaluate(() => window.reply = null);
   await page.locator('.failure').click();
   await count(page, 1);
@@ -424,9 +427,10 @@ test('a new article replaces the wider main area, and metadata changes invalidat
 });
 
 test('queued text that moves out of the article is never sent', async t => {
+  const first = 'First item '.repeat(161).trim(); // Fill the first batch before moving the next paragraph.
   const page = await setup(t, `
     <div class="layout with-sidebar"><main><article>
-      <p>First item</p><p>Moved item</p><p>Last item</p>
+      <p>${first}</p><p>Moved item</p><p>Last item</p>
     </article></main><aside></aside></div>`);
   await page.evaluate(() => {
     const request = window.GM_xmlhttpRequest;
@@ -440,7 +444,7 @@ test('queued text that moves out of the article is never sent', async t => {
   await toggle(page);
   await count(page, 2);
   await page.waitForTimeout(650);
-  assert.deepEqual(await sent(page), ['First item','Last item']);
+  assert.deepEqual(await sent(page), [first,'Last item']);
   assert.equal(await page.locator('aside ' + output).count(), 0);
 });
 
@@ -451,4 +455,213 @@ test('an explicit feed keeps sibling posts, without nested comments or surroundi
   await toggle(page);
   await count(page, 2);
   assert.deepEqual(await sent(page), ['First post','Second post']);
+});
+
+const story = n => '<article>' + Array.from({length:n}, (_,i) => '<p>Story number ' + (i+1) + '</p>').join('') + '</article>';
+const ai = {provider:'openai', api};
+const requests = page => page.evaluate(() => calls);
+
+for (const provider of ['google', 'openai']) {
+  test(provider + ' packs a short page into one request and caches per paragraph', async t => {
+    const page = await setup(t, story(10), {provider, api});
+    await toggle(page);
+    await count(page,10);
+    assert.equal((await requests(page)).length,1);
+    assert.equal((await sent(page)).length,10);
+    await toggle(page);
+    await page.locator('p').first().evaluate(p => p.textContent = 'Updated paragraph');
+    await toggle(page);
+    await count(page,10);
+    const log = await requests(page);
+    assert.equal(log.length,2);
+    assert.deepEqual(log[1].items,['Updated paragraph']);
+  });
+}
+
+test('streamed JSON lines survive split UTF-8, arbitrary chunk boundaries, and out-of-order IDs', async t => {
+  const page = await setup(t, story(3), ai);
+  await page.evaluate(() => {
+    window.GM_xmlhttpRequest = options => {
+      const body = JSON.parse(options.data);
+      calls.push(body);
+      const response = new ReadableStream({start(controller) {
+        const encoder = new TextEncoder();
+        window.emit = text => {
+          const bytes = encoder.encode('data: '+JSON.stringify({choices:[{delta:{content:text}}]})+'\r\n\r\n');
+          for (const byte of bytes) controller.enqueue(Uint8Array.of(byte));
+        };
+        window.end = () => {
+          controller.enqueue(encoder.encode('data: [DONE]\n\n'));
+          controller.close();
+          options.onload({status:200});
+        };
+      }});
+      options.onloadstart({status:200, response});
+      return {abort() { options.onabort(); }};
+    };
+  });
+  await toggle(page);
+  await page.waitForFunction(() => !!window.emit);
+  await page.evaluate(() => { emit('{"id":2,"te'); emit('xt":"第二段"}\n'); });
+  await count(page,1);
+  assert.equal(await page.locator('p').nth(1).locator(output).innerText(),'第二段');
+  await page.evaluate(() => {
+    emit('{"id":3,"text":"第三段"}\n{"id":1,"text":"第一段"}');
+    end();
+  });
+  await count(page,3);
+  assert.deepEqual(await page.locator(output).allTextContents(),['第一段','第二段','第三段']);
+  const log = await requests(page);
+  assert.equal(log.length,1);
+  assert.equal(log[0].stream,true);
+  assert.deepEqual(JSON.parse(log[0].messages[1].content).map(p => p.id),[1,2,3]);
+});
+
+test('missing IDs are retried alone, unrelated IDs are ignored', async t => {
+  const page = await setup(t, story(3), ai);
+  await page.evaluate(() => {
+    const request = window.GM_xmlhttpRequest;
+    window.GM_xmlhttpRequest = options => {
+      if (!calls.length) window.reply = JSON.stringify({choices:[{message:{content:
+        '{"id":3,"text":"Third answer"}\n{"id":99,"text":"Stray"}\n{"id":1,"text":"First answer"}'}}]});
+      else window.reply = null;
+      return request(options);
+    };
+  });
+  await toggle(page);
+  await count(page,3);
+  const log = await requests(page);
+  assert.equal(log.length,2);
+  assert.deepEqual(log[1].items,['Story number 2']);
+  assert.deepEqual(await page.locator(output).allTextContents(),['First answer','test-model Story number 2','Third answer']);
+});
+
+test('Google never shifts translations after a broken paragraph separator', async t => {
+  const page = await setup(t, story(3));
+  await page.evaluate(() => {
+    const request = window.GM_xmlhttpRequest;
+    window.GM_xmlhttpRequest = options => {
+      window.reply = calls.length ? null : JSON.stringify([[['Wrong⟦P2⟧order⟦P1⟧ignored']]]);
+      return request(options);
+    };
+  });
+  await toggle(page);
+  await count(page,3);
+  assert.deepEqual((await requests(page)).map(c=>c.items.length),[3,1,1,1]);
+  assert.deepEqual(await page.locator(output).allTextContents(),[1,2,3].map(i=>'zh-CN Story number '+i));
+});
+
+test('stream rejection retries the same endpoint without streaming and remembers it', async t => {
+  const page = await setup(t, story(3), ai);
+  await page.evaluate(() => {
+    const request = window.GM_xmlhttpRequest;
+    window.GM_xmlhttpRequest = options => {
+      window.statusCode = JSON.parse(options.data).stream ? 422 : 200;
+      return request(options);
+    };
+  });
+  await toggle(page);
+  await count(page,3);
+  await page.locator('article').evaluate(el => el.insertAdjacentHTML('beforeend','<p>Next item</p><p>Another item</p>'));
+  await count(page,5);
+  const log = await requests(page);
+  assert.deepEqual(log.map(c=>c.body.stream),[true,false,false]);
+  assert.ok(log.every(c=>c.url===log[0].url));
+});
+
+test('rate limit pauses all pending batches without per-paragraph fallbacks', async t => {
+  const page = await setup(t, story(32), ai);
+  await page.evaluate(()=>window.statusCode = 429);
+  await toggle(page);
+  await page.waitForTimeout(650);
+  assert.equal((await requests(page)).length,1);
+  await page.evaluate(()=>window.statusCode = 200);
+  await page.locator('.trigger').click();
+  await page.locator('.failure').click();
+  await count(page,32);
+  assert.ok((await requests(page)).every(c => c.items.length <= 15));
+});
+
+test('fast scroll prioritizes the new viewport and discards distant queued work', async t => {
+  const page = await setup(t, '<style>p{height:90px;margin:0}</style>'+story(100), ai);
+  await page.evaluate(()=>window.delay=460);
+  await toggle(page);
+  await page.waitForFunction(()=>calls.length===1);
+  await page.evaluate(()=>scrollTo(0, 90*70));
+  await page.waitForFunction(()=>calls.length>=2);
+  const log = await requests(page);
+  assert.ok(log[0].items.length <= 15);
+  assert.ok(log[1].items[0].match(/number 7[01]$/));
+  assert.ok(!log.flatMap(c=>c.items).includes('Story number 50'));
+  await toggle(page);
+  await page.waitForTimeout(650);
+  assert.equal((await requests(page)).length,2);
+  assert.equal(await page.locator(output).count(),0);
+});
+
+test('batch sizes, concurrent requests and first-screen budget stay bounded', async t => {
+  const page = await setup(t, '<article>'+Array.from({length:38},(_,i)=>
+    '<p style="height:40px;margin:0">Paragraph '+i+' '+'word '.repeat(35)+'</p>').join('')+'</article>',ai);
+  await page.evaluate(()=> {
+    const request=window.GM_xmlhttpRequest;
+    window.delay=520;
+    window.running=0;
+    window.peak=0;
+    window.GM_xmlhttpRequest=options=>{
+      window.peak=Math.max(peak,++window.running);
+      const load=options.onload;
+      options.onload=response=>{window.running--;load(response);};
+      return request(options);
+    };
+  });
+  await toggle(page);
+  await count(page,38);
+  const log = await requests(page);
+  assert.equal(await page.evaluate(()=>peak),2);
+  assert.ok(log.length<=4);
+  assert.ok(log[0].items.join('').length<=1000);
+  assert.ok(log.every(c=>c.items.length<=15 && c.items.join('').length<=3000));
+});
+
+test('truncated JSON lines and corrupted placeholders preserve good IDs and retry only damaged ones', async t => {
+  const page = await setup(t, '<article><p>Keep <code>value</code></p><p>Second item</p><p>Third item</p></article>',ai);
+  await page.evaluate(() => {
+    const request = window.GM_xmlhttpRequest;
+    window.GM_xmlhttpRequest = options => {
+      window.reply = !calls.length ? JSON.stringify({choices:[{finish_reason:'length',message:{content:
+        '{"id":1,"text":"Missing placeholder"}\n{"id":2,"text":"Good"}\n{"id":3,"tex'}}]}) : null;
+      return request(options);
+    };
+  });
+  await toggle(page);
+  await count(page,3);
+  assert.deepEqual((await requests(page)).map(c=>c.items),[
+    ['Keep ⟦1⟧','Second item','Third item'],['Keep ⟦1⟧'],['Third item'],
+  ]);
+  assert.deepEqual(await page.locator(output).allTextContents(),['test-model Keep value','Good','test-model Third item']);
+});
+
+test('stopping an active stream clears early translations and prevents late writes', async t => {
+  const page = await setup(t,story(2),ai);
+  await page.evaluate(() => {
+    window.GM_xmlhttpRequest = options => {
+      const response = new ReadableStream({start(controller) {
+        window.emit = id => {
+          const content=JSON.stringify({id,text:'Item '+id})+'\n';
+          controller.enqueue(new TextEncoder().encode('data: '+JSON.stringify({choices:[{delta:{content}}]})+'\n\n'));
+          if (id===2) controller.close();
+        };
+        emit(1);
+      }});
+      options.onloadstart({status:200,response});
+      return {abort(){window.aborted = true;options.onabort();}};
+    };
+  });
+  await toggle(page);
+  await count(page,1);
+  await toggle(page);
+  await page.evaluate(()=>emit(2));
+  await page.waitForTimeout(100);
+  assert.equal(await page.evaluate(()=>window.aborted),true);
+  assert.equal(await page.locator(output).count(),0);
 });
