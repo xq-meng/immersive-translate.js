@@ -1,6 +1,6 @@
 # 对读 · 网页双语翻译 (immersive-translate.js)
 
-用一个 [Tampermonkey](https://www.tampermonkey.net/) 脚本在网页原文下方显示译文。默认使用免密钥的 Google 翻译，目标语言是简体中文。也可以接入自己的 OpenAI 兼容服务，在面板里随时切换。
+用一个 [Tampermonkey](https://www.tampermonkey.net/) 脚本在网页正文下方逐段显示译文。默认使用免密钥的 Google 翻译，目标语言是简体中文。也可以接入自己的 OpenAI 兼容服务，在面板里随时切换。
 
 **[安装或更新对读](https://raw.githubusercontent.com/xq-meng/immersive-translate.js/main/duidu.user.js)** · [查看源码](./duidu.user.js)
 
@@ -10,7 +10,7 @@
 
 1. 安装 Tampermonkey（篡改猴）。在较新的 Chromium 浏览器中，打开该扩展的详情页，开启「允许运行用户脚本」。具体位置见 [Tampermonkey 官方说明](https://www.tampermonkey.net/faq.php?q=Q209)。
 2. 点击 [安装对读](https://raw.githubusercontent.com/xq-meng/immersive-translate.js/main/duidu.user.js)，在 Tampermonkey 弹出的页面中确认安装。如果只看到源码，可以复制全部内容，在 Tampermonkey 中添加新脚本，覆盖默认模板并保存。
-3. 刷新一个普通英文网页，点击右下方的绿色按钮，选择「翻译本页」。使用 Google 翻译时，目标域名是 `translate.googleapis.com`。
+3. 刷新一个普通英文网页，点击右下方的绿色按钮，选择「翻译正文」。使用 Google 翻译时，目标域名是 `translate.googleapis.com`。
 
 从 v0.1.0 升级时，油猴可能提示新增网络权限。为了连接你填写的任意服务地址，脚本声明了 [`@connect *`](https://www.tampermonkey.net/documentation.php?locale=zh_CN&q=connect)。首次连接自定义接口时，核对弹窗中的目标 URL，选择「临时允许」或针对该域名的「总是允许」即可。无需允许全部域名。
 
@@ -44,14 +44,20 @@
 
 ## 阅读
 
+从 v0.3.0 起，点击「翻译正文」、使用快捷键或开启网站自动翻译时，脚本会先识别正文，再把附近的段落发送给所选服务。两种翻译服务使用相同的筛选规则。
+
+- 优先识别文章、文档和主内容区，保留标题、正文、列表和图注。在 GitHub 仓库首页优先阅读 README。
+- 尽量排除导航、侧栏、广告、目录、署名、分享控件、推荐、评论和页脚。页面切换文章或加载更多内容时，会重新检查翻译范围。
+- 没有明确正文标记时，脚本会根据段落数量和文字长度推断主要区域。找不到合适区域时会显示「未识别到正文」，不会退回到整页翻译。特殊排版可能误选或漏选，可将鼠标移到需要的段落，按下单段快捷键。
+
 | 操作 | macOS | Windows / Linux |
 | --- | --- | --- |
-| 开启网页双语阅读，或清除已有译文 | Option + S | Alt + S |
+| 翻译正文，或清除已有译文 | Option + S | Alt + S |
 | 显示或隐藏鼠标所在段落的译文 | Option + Q | Alt + Q |
 | 关闭设置面板 | Esc | Esc |
 
 - 面板里可以选择八种目标语言，以及竖线、浅底或简洁样式。样式立即生效，无需重新翻译。
-- 开启「本站自动使用当前服务」会立即翻译本页。下次访问同一来源时，只有当前选中的服务已在该站点开启自动翻译，脚本才会自动工作。Google 与各个 API 地址分别记忆这个开关。「恢复原文」只停止当前页面。
+- 开启「本站自动使用当前服务」会立即翻译当前页面的正文。下次访问同一来源时，只有当前选中的服务已在该站点开启自动翻译，脚本才会自动工作。Google 与各个 API 地址分别记忆这个开关。「恢复原文」只停止当前页面。
 - 通过 Tampermonkey 菜单可以隐藏悬浮按钮、打开设置或切换翻译。按钮角标黄色表示正在翻译，红色表示部分请求失败。网络恢复或服务限流结束后，可在面板内重试。
 
 ## 数据和限制
@@ -63,7 +69,7 @@
 
 ## 验证
 
-在 macOS 的 Helium（Chromium 159）临时配置中，用 Tampermonkey 5.5.1 测试了 Google 真实翻译和本地模拟的 Chat Completions 接口。另有 [浏览器回归测试](./tests/browser.mjs)，使用模拟的油猴接口和翻译结果，覆盖段落识别、动态内容、快捷键、服务切换、凭据处理、重试和还原。
+v0.3.0 使用 GitHub 仓库首页、维基百科词条和 MDN 文档的静态样本验证了正文识别。[浏览器回归测试](./tests/browser.mjs) 使用模拟的油猴接口和翻译结果，覆盖正文范围、动态内容、快捷键、服务切换、凭据处理、重试和还原。v0.2.0 还在 Helium（Chromium 159）的独立配置中，用 Tampermonkey 5.5.1 验证了 Google 真实翻译和本地模拟的 Chat Completions 接口。
 
 如需运行测试，在项目根目录执行以下命令。日常使用无需安装 Node.js 或 Playwright。
 

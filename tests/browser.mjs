@@ -91,8 +91,10 @@ test('manual start, exclusions, deduplication, safe rendering and exact restore'
 
 test('nested content, dynamically inserted or rewritten paragraphs, lazy scrolling', async t => {
   const page = await setup(t, `
-    <div>Outer text<p>Inner text</p>After text</div>
-    <section style="margin-top:3000px"><p id="far">Not yet visible</p></section>`);
+    <main>
+      <div>Outer text<p>Inner text</p>After text</div>
+      <section style="margin-top:3000px"><p id="far">Not yet visible</p></section>
+    </main><p>Unrelated note outside the document</p>`);
   await toggle(page);
   await count(page, 3);
   assert.ok(!(await sent(page)).includes('Not yet visible'));
@@ -324,4 +326,129 @@ test('a stale tab cannot restore a removed key when switching providers', async 
   assert.equal(call.url, 'https://new.test/v1/chat/completions');
   assert.equal(call.headers.Authorization, undefined);
   assert.equal(call.body.model, 'new-model');
+});
+
+test('only the article and title reach the service, including on automatic API translation', async t => {
+  const site = 'auto-api:https://translate.test/v1/chat/completions:https://reader.test';
+  const page = await setup(t, `
+    <header><h1>Site title</h1><p>News of the day</p></header>
+    <main>
+      <h1>Article title</h1><p>Other news from this week</p>
+      <aside><article><p>A promoted story in a sidebar</p></article></aside>
+      <article>
+        <header><p class="byline">Written by an author</p></header>
+        <p>First paragraph<span class="share-buttons">Post to social media</span></p>
+        <h2>Details</h2><ul><li>Useful list item</li></ul>
+        <div id="table-of-contents"><p>List of sections</p></div>
+        <div class="articleAd"><p>Ad inside the article</p></div>
+        <aside><p>Sidebar text</p></aside>
+        <div data-testid="comment-thread"><p>A very long comment about the article</p></div>
+        <div class="related-posts"><article><p>More stories</p></article></div>
+        <section aria-labelledby="see_also"><p>Other links</p></section>
+      </article>
+      <div role="complementary"><p>More articles</p></div>
+    </main>
+    <footer><p>Footer text</p></footer>`, {provider:'openai', api, [site]:true});
+  await count(page, 4);
+  await page.waitForTimeout(500);
+  assert.deepEqual((await sent(page)).sort(), ['Article title','Details','First paragraph','Useful list item']);
+});
+
+test('without landmarks the densest prose wins and unrelated columns stay untouched', async t => {
+  const page = await setup(t, `
+    <div><p>One short note</p></div>
+    <div><h1>The story</h1>
+      <p>A detailed paragraph that introduces the main topic to readers.</p>
+      <p>Another paragraph continues with background and observations.</p>
+    </div>
+    <div><p><a href="#">A link with a very long description that is repeated in the menu</a></p></div>
+    <section class="comments"><p>${'An especially verbose comment. '.repeat(32)}</p></section>`);
+  await toggle(page);
+  await count(page, 3);
+  assert.deepEqual((await sent(page)).sort(), [
+    'The story','A detailed paragraph that introduces the main topic to readers.',
+    'Another paragraph continues with background and observations.',
+  ].sort());
+});
+
+test('no prose means no requests until the main content arrives, including SPA replacements', async t => {
+  const page = await setup(t, '<nav><p>Menu text</p></nav><div>Sign in today</div><aside><p>Sidebar</p></aside>');
+  await toggle(page);
+  await page.waitForTimeout(400);
+  assert.deepEqual(await sent(page), []);
+  await page.evaluate(() => document.body.insertAdjacentHTML('beforeend',
+    '<main><p>First article</p><p class="comments">Ignore this comment</p></main>'));
+  await count(page, 1);
+  await page.locator('main').evaluate(el => el.outerHTML =
+    '<div role="main"><div class="post-content"><p>Second article</p></div><p>Unrelated</p></div>');
+  await page.locator(output).filter({hasText:'Second article'}).waitFor();
+  await page.evaluate(() => document.querySelector('.post-content').insertAdjacentHTML('beforeend',
+    '<p>More prose</p><div class="recommended"><p>Advertisement</p></div>'));
+  await count(page, 2);
+  await page.waitForTimeout(350);
+  assert.deepEqual(await sent(page), ['First article','Second article','More prose']);
+});
+
+test('manual shortcut can explicitly include a sidebar, with normal restore and switching', async t => {
+  const page = await setup(t, '<article><p>Read this</p></article><aside><p>Optional sidebar</p></aside>');
+  await toggle(page);
+  await count(page, 1);
+  assert.deepEqual(await sent(page), ['Read this']);
+  await page.locator('aside p').hover();
+  await page.keyboard.press('Alt+q');
+  await count(page, 2);
+  await page.locator('.trigger').click();
+  await page.locator('select').selectOption('ja');
+  await page.locator('aside [lang=ja]').waitFor();
+  await count(page, 2);
+  await page.locator('aside p').hover();
+  await page.keyboard.press('Alt+q');
+  await count(page, 1);
+  assert.equal(await page.locator('article ' + output).count(), 1);
+  await toggle(page);
+  await count(page, 0);
+});
+
+test('a new article replaces the wider main area, and metadata changes invalidate translations', async t => {
+  const page = await setup(t, '<main><p>Summary in main</p></main>');
+  await toggle(page);
+  await count(page, 1);
+  await page.locator('main').evaluate(el => el.insertAdjacentHTML('beforeend','<article><p>Article body</p></article>'));
+  await page.locator('article ' + output).waitFor();
+  await count(page, 1);
+  await page.locator('article p').evaluate(p => p.className = 'related');
+  await count(page, 0);
+  await page.locator('article p').evaluate(p => p.className = 'story');
+  await count(page, 1);
+  assert.deepEqual(await sent(page), ['Summary in main','Article body']);
+});
+
+test('queued text that moves out of the article is never sent', async t => {
+  const page = await setup(t, `
+    <div class="layout with-sidebar"><main><article>
+      <p>First item</p><p>Moved item</p><p>Last item</p>
+    </article></main><aside></aside></div>`);
+  await page.evaluate(() => {
+    const request = window.GM_xmlhttpRequest;
+    window.GM_xmlhttpRequest = options => {
+      const handle = request(options);
+      if (calls.length === 1) setTimeout(() => document.querySelector('aside').append(
+        document.querySelector('article p:nth-child(2)')), 100);
+      return handle;
+    };
+  });
+  await toggle(page);
+  await count(page, 2);
+  await page.waitForTimeout(650);
+  assert.deepEqual(await sent(page), ['First item','Last item']);
+  assert.equal(await page.locator('aside ' + output).count(), 0);
+});
+
+test('an explicit feed keeps sibling posts, without nested comments or surrounding cards', async t => {
+  const page = await setup(t, `<main><p>Side story</p>
+    <div role="feed"><article><p>First post</p><div class="comment"><p>Skip me</p></div></article>
+    <article><p>Second post</p></article></div></main>`);
+  await toggle(page);
+  await count(page, 2);
+  assert.deepEqual(await sent(page), ['First post','Second post']);
 });

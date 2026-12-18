@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         对读 · 网页双语翻译
 // @namespace    urn:duidu:userscript
-// @version      0.2.0
-// @description  Google 翻译与 OpenAI 兼容接口可切换。Alt+S 切换整页，Alt+Q 切换当前段落。
+// @version      0.3.0
+// @description  只翻译网页正文，支持 Google 和 OpenAI 兼容接口。Alt+S 切换正文翻译，Alt+Q 切换当前段落。
 // @homepageURL  https://github.com/xq-meng/immersive-translate.js
 // @updateURL    https://raw.githubusercontent.com/xq-meng/immersive-translate.js/main/duidu.user.js
 // @downloadURL  https://raw.githubusercontent.com/xq-meng/immersive-translate.js/main/duidu.user.js
@@ -51,7 +51,123 @@
   ].join(',');
   const EXCLUDED = SKIP + ',' + LITERAL;
   const boundary = BLOCK + ',ul,ol,dl,table,figure,aside,header,footer,nav,hr,pre,details,form';
-  const PROSE = 'article,[role="article"],.markdown-body';
+  const PROSE = [
+    'article,[role="article"],[itemprop~="articleBody"],.markdown-body,.mw-parser-output',
+    '.article-body,.article-content,.entry-content,.post-body,.post-content,.story-body',
+    '#article-body,#article-content,#js_content,.theme-doc-markdown,.vp-doc',
+  ].join(',');
+  const MAIN = 'main,[role="main"],[role="feed"]';
+  const CONTENT = '#main,#content,#main-content,.main-content,.page-content,#mw-content-text';
+  const LANDMARK = [PROSE, MAIN, CONTENT].join(',');
+  const EXTRA = [
+    'aside,[role="banner"],[role="complementary"],[role="contentinfo"],[role="search"]',
+    '[role="dialog"],[role="comment"],[role="menubar"],[role="tablist"],[role="status"]',
+    '[itemprop~="comment"],[itemprop~="author"],[aria-modal="true"],address,time',
+    '.mw-editsection,.mw-references-wrap,.reflist,.navbox,.sistersitebox,.hatnote,.baseline-indicator',
+    '.mw-parser-output section[aria-labelledby="Notes"],sup.reference,[role="doc-bibliography"]',
+  ].join(',');
+  const EXTRA_NAME = new RegExp('(?:^|[^a-z0-9])(?:' + [
+    'sidebar|side-bar|right-rail|nav|navbar|navigation|menu|footer|site-header|masthead|topbar',
+    'breadcrumbs?|toc|table-of-contents|pagination|toolbar|actions|byline|author|metadata|post-meta|article-meta',
+    'tags|share|sharing|social|comments?|replies|reply|discussion|disqus|related|recommend(?:ed|ations?)?',
+    'suggestions?|read-next|more-stories|trending|popular-posts|ads?|advert(?:isement)?|adslot|sponsored',
+    'promo|newsletter|subscribe|cookie|popup|modal|widget',
+  ].join('|') + ')(?:[^a-z0-9]|$)', 'i');
+
+  function extra(el) {
+    if (el.matches(EXTRA)) return true;
+    if (/^(see[-_ ]also|external[-_ ]links|further[-_ ]reading|references|feedback)$/i.test(el.getAttribute('aria-labelledby'))) return true;
+    const name = [el.matches('h1,h2,h3,h4,h5,h6') ? '' : el.id, el.getAttribute('class'), el.getAttribute('data-testid'), el.getAttribute('aria-label')]
+      .join(' ').replace(/([a-z])([A-Z])/g, '$1-$2').replace(/\b(?:has|with|no)[-_]sidebar\b/gi, '');
+    return EXTRA_NAME.test(name) || /^(评论区?|相关推荐|推荐阅读|侧边栏|目录|广告|分享)$/.test(el.getAttribute('aria-label'));
+  }
+
+  function allowed(el) {
+    if (!el.isConnected || el.closest(EXCLUDED)) return false;
+    for (let node = el; node && node !== document.body; node = node.parentElement) {
+      if (extra(node)) return false;
+    }
+    return true;
+  }
+
+  // Score original, non-link prose only. Injected translations must never affect selection.
+  function proseSize(el) {
+    const walker = document.createTreeWalker(el, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT, {
+      acceptNode(node) {
+        if (node.nodeType === Node.TEXT_NODE) return NodeFilter.FILTER_ACCEPT;
+        return node.matches(EXCLUDED + ',a') || extra(node) ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_SKIP;
+      },
+    });
+    let size = 0;
+    while (size < 12000 && walker.nextNode()) size += walker.currentNode.data.trim().length;
+    return size;
+  }
+
+  function strongest(elements) {
+    if (elements.length < 2) return elements[0];
+    let winner, best = -1;
+    for (const el of elements) {
+      const score = proseSize(el);
+      if (score > best) { winner = el; best = score; }
+    }
+    return winner;
+  }
+
+  // Pages without landmarks: prefer a cluster of paragraphs over scattered UI text.
+  function inferContent() {
+    const scores = new Map();
+    function add(el, weight) {
+      scores.set(el, (scores.get(el) || 0) + weight);
+    }
+    for (const p of document.querySelectorAll('p,blockquote')) {
+      if (!allowed(p) || p.closest('header,a') || !visible(p)) continue;
+      const size = proseSize(p);
+      if (size < 2) continue;
+      const container = p.parentElement;
+      const weight = 30 + Math.min(size, 500);
+      add(container, weight);
+      if (container !== document.body && container.parentElement !== document.body) add(container.parentElement, weight * 0.55);
+    }
+    if (!scores.size) {
+      for (const el of document.querySelectorAll('div,section')) {
+        if (el.querySelector('div,section') || el.closest('header,a') || !allowed(el) || !visible(el)) continue;
+        const size = proseSize(el);
+        if (size < 60) continue;
+        add(el, size);
+        if (el.parentElement !== document.body) add(el.parentElement, size * 0.6);
+      }
+    }
+    let winner, best = 0;
+    for (const [el, score] of scores) {
+      if (score > best) { best = score; winner = el; }
+    }
+    if (!winner) return [];
+    if (winner !== document.body) return [winner];
+    return [...document.body.children].filter(el => el.matches('p,h1,h2,h3,blockquote,figure,ul,ol') && allowed(el));
+  }
+
+  function mainRegions() {
+    const candidates = (root, selector) => [...root.querySelectorAll(selector)].filter(el =>
+      allowed(el) && (visible(el) || getComputedStyle(el).display === 'contents'));
+    const main = strongest(candidates(document.body, MAIN));
+    const area = main || document.body;
+    const articles = candidates(area, PROSE).filter(el => !el.parentElement.closest(PROSE));
+    let regions;
+    if (articles.length) {
+      const feed = articles[0].closest('[role="feed"]');
+      regions = feed && articles.every(el => feed.contains(el)) ? articles : [strongest(articles)];
+    } else {
+      const content = strongest(candidates(area, CONTENT)) || main;
+      regions = content ? [content] : inferContent();
+    }
+    // A document title often precedes the article, for example on wiki pages.
+    if (regions.length === 1 && !regions[0].matches('h1') && !regions[0].querySelector('h1')) {
+      const title = candidates(area, 'h1').find(h => !h.closest('body > header') &&
+        !h.closest(PROSE) && (h.compareDocumentPosition(regions[0]) & Node.DOCUMENT_POSITION_FOLLOWING));
+      if (title) regions.unshift(title);
+    }
+    return regions;
+  }
 
   function visible(el) {
     if (el.checkVisibility) return el.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true });
@@ -73,7 +189,7 @@
     if (!el.isConnected || el.closest(EXCLUDED) || !visible(el)) return [];
     const outsideArticle = !manual && !el.closest(PROSE);
     const generic = outsideArticle && el.matches('div,li,td,th,section,main,body');
-    if (outsideArticle && el.closest('header,aside,[role="banner"],[role="complementary"]') && !el.matches('p,h1')) return [];
+    if (outsideArticle && el.closest('header') && !el.matches('h1')) return [];
     if (generic) {
       const css = getComputedStyle(el);
       if (css.display.includes('grid') || (css.display.includes('flex') && css.flexDirection.startsWith('row'))) return [];
@@ -85,7 +201,7 @@
         raw += node.data;
         if (generic && /\p{L}/u.test(node.data) && !node.parentElement.closest('a')) hasProse = true;
       } else if (node.nodeType === Node.ELEMENT_NODE) {
-        if (node.matches(SKIP + ',' + boundary)) return;
+        if (node.matches(SKIP + ',' + boundary) || (!manual && extra(node))) return;
         if (node.tagName === 'BR') { raw += '\n'; return; }
         if (!visible(node) && getComputedStyle(node).display !== 'contents') return;
         if (node.matches(LITERAL)) {
@@ -250,12 +366,17 @@
     });
   }
 
-  function translate(text, signal) {
+  function translate(text, signal, stillNeeded) {
     const lang = target;
     const config = activeApi();
     const key = JSON.stringify([config && endpoint(config.base), config?.model, lang, text]);
     if (cache.has(key)) return Promise.resolve(cache.get(key));
-    if (pending.has(key)) return pending.get(key);
+    const existing = pending.get(key);
+    if (existing) {
+      existing.consumers.push(stillNeeded);
+      return existing.job;
+    }
+    const consumers = [stillNeeded];
     const job = (async () => {
       const results = [];
       for (const chunk of chunks(text)) {
@@ -265,6 +386,8 @@
         if (start > Date.now()) await new Promise(done => setTimeout(done, start - Date.now()));
         signal.throwIfAborted();
         if (paused) throw new Error(paused);
+        // The page can move or rewrite a paragraph while it waits for a request slot.
+        if (!consumers.some(check => check())) throw new DOMException('段落已改变', 'AbortError');
         results.push(await request(chunk, lang, signal, config));
       }
       signal.throwIfAborted();
@@ -273,9 +396,9 @@
       cache.set(key, value);
       return value;
     })().finally(() => {
-      if (pending.get(key) === job) pending.delete(key);
+      if (pending.get(key)?.job === job) pending.delete(key);
     });
-    pending.set(key, job);
+    pending.set(key, { job, consumers });
     return job;
   }
 
@@ -319,6 +442,8 @@
       this.full = full;
       this.controller = new AbortController();
       this.near = new Set();
+      this.regions = [];
+      this.manual = new Set();
       this.exceptions = new Set();
       this.records = new Map();
       this.queue = new Set();
@@ -339,13 +464,28 @@
       this.changes = new MutationObserver(list => this.changed(list));
       this.changes.observe(document.documentElement, {
         subtree: true, childList: true, characterData: true,
-        attributes: true, attributeFilter: ['hidden', 'open', 'aria-hidden', 'translate', 'contenteditable'],
+        attributes: true, attributeOldValue: true,
+        attributeFilter: ['hidden', 'open', 'aria-hidden', 'translate', 'contenteditable', 'role', 'class', 'id',
+          'aria-label', 'aria-labelledby', 'itemprop', 'data-testid'],
       });
-      if (full) this.scan(document.body);
+      if (full) this.selectContent();
+    }
+
+    inContent(el) {
+      return this.regions.some(root => root.contains(el)) && allowed(el);
+    }
+
+    selectContent() {
+      const regions = mainRegions();
+      if (regions.length === this.regions.length && regions.every((el, i) => el === this.regions[i])) return;
+      this.regions = regions;
+      this.viewport.disconnect();
+      this.near.clear();
+      for (const root of regions) this.scan(root);
     }
 
     scan(root) {
-      if (!root.isConnected || root.closest(EXCLUDED)) return;
+      if (!this.inContent(root)) return;
       if (root.matches(BLOCK)) this.viewport.observe(root);
       for (const el of root.querySelectorAll(BLOCK)) this.viewport.observe(el);
     }
@@ -354,6 +494,9 @@
       for (const m of list) {
         const el = m.target.nodeType === Node.ELEMENT_NODE ? m.target : m.target.parentElement;
         if (!el || el.closest(OWN)) continue;
+        if (m.type === 'attributes' && ['class', 'id'].includes(m.attributeName) &&
+            !el.matches(LANDMARK) && !this.regions.includes(el) && !extra(el) &&
+            !EXTRA_NAME.test(m.oldValue || '')) continue;
         if (m.type === 'childList') {
           const nodes = [...m.addedNodes, ...m.removedNodes];
           if (nodes.every(n => n.nodeType === 1 && n.matches(OWN))) continue;
@@ -373,13 +516,19 @@
       if (this.timer || (!this.roots.size && !this.dirty.size)) return;
       this.timer = setTimeout(() => {
         this.timer = null;
-        for (const el of this.records.keys()) if (!el.isConnected) this.forget(el);
-        for (const set of [this.near, this.exceptions]) {
+        if (this.full && (!this.regions.length || this.regions.some(el => !allowed(el)) ||
+            [...this.roots].some(el => this.regions.includes(el) || el.matches(LANDMARK) || el.querySelector(LANDMARK) ||
+              !this.regions.some(root => root.contains(el))))) this.selectContent();
+        for (const el of this.records.keys()) {
+          if (!el.isConnected || (!this.manual.has(el) && !this.inContent(el))) this.forget(el);
+        }
+        for (const set of [this.near, this.exceptions, this.manual]) {
           for (const el of set) if (!el.isConnected) set.delete(el);
         }
         for (const root of this.roots) {
           if (this.full) this.scan(root);
-          for (const el of this.full ? this.near : this.exceptions) if (root.contains(el)) this.dirty.add(el);
+          for (const el of this.near) if (root.contains(el)) this.dirty.add(el);
+          for (const el of this.manual) if (root.contains(el)) this.dirty.add(el);
         }
         for (const el of this.dirty) this.refresh(el);
         this.dirty.clear();
@@ -397,7 +546,8 @@
     }
 
     wanted(el) {
-      return el.isConnected && (this.full ? this.near.has(el) && !this.exceptions.has(el) : this.exceptions.has(el));
+      return el.isConnected && (this.manual.has(el) ||
+        (this.near.has(el) && !this.exceptions.has(el) && this.inContent(el)));
     }
 
     refresh(el) {
@@ -406,7 +556,7 @@
         if (old) this.forget(el);
         return;
       }
-      const parts = readBlock(el, !this.full);
+      const parts = readBlock(el, this.manual.has(el));
       if (old && unchanged(old.parts, parts) && old.nodes.every(n => n.isConnected)) return;
       this.forget(el);
       if (!parts.length) return;
@@ -438,18 +588,17 @@
 
     async run(record) {
       const { el, parts } = record;
-      const current = () => session === this && this.records.get(el) === record && el.isConnected;
+      const current = () => session === this && this.records.get(el) === record &&
+        (this.manual.has(el) ? el.isConnected : this.inContent(el));
+      const stillNeeded = () => current() && unchanged(parts, readBlock(el, this.manual.has(el)));
       try {
         const values = [];
         for (const part of parts) {
-          if (!current() || !unchanged(parts, readBlock(el, !this.full))) {
-            if (current()) this.refresh(el);
-            return;
-          }
-          values.push(await translate(part.text, this.controller.signal));
+          if (!current()) return;
+          values.push(await translate(part.text, this.controller.signal, stillNeeded));
         }
         if (!current()) return;
-        if (!unchanged(parts, readBlock(el, !this.full))) return this.refresh(el);
+        if (!unchanged(parts, readBlock(el, this.manual.has(el)))) return this.refresh(el);
         parts.forEach((part, i) => {
           const node = render(part, values[i]);
           if (node) record.nodes.push(node);
@@ -457,6 +606,7 @@
         record.state = 'done';
       } catch (error) {
         if (!current()) return;
+        if (error.name === 'AbortError') return this.refresh(el);
         record.state = 'error';
         record.error = error.message;
       }
@@ -494,23 +644,26 @@
   function toggleParagraph(element) {
     if (!element || element.closest(EXCLUDED)) return;
     const el = element.closest(BLOCK);
-    if (!el || !readBlock(el, !session?.full).length) return;
+    if (!el || !readBlock(el, true).length) return;
     if (!session) session = new Reading(false);
-    const { exceptions, full } = session;
-    if (exceptions.has(el)) exceptions.delete(el);
-    else exceptions.add(el);
-    if (full) session.near.add(el);
+    const { exceptions, full, manual } = session;
+    if (manual.delete(el) || session.records.has(el)) {
+      if (full) exceptions.add(el);
+    } else {
+      exceptions.delete(el);
+      manual.add(el);
+    }
     session.refresh(el);
-    if (!full && !exceptions.size) setPage(false);
+    if (!full && !manual.size) setPage(false);
     updateUI();
   }
 
   function restartReading() {
     if (!session) return;
-    const { full, exceptions } = session;
+    const { full, exceptions, manual } = session;
     setPage(full);
     if (full) session.exceptions = exceptions;
-    else exceptions.forEach(toggleParagraph);
+    manual.forEach(toggleParagraph);
   }
 
   function switchProvider(next, config) {
@@ -820,14 +973,15 @@
       if (r.state === 'done') done += r.nodes.length;
     }
     const summary = !session ? '双语阅读' : queued ? '翻译中 · 已译 ' + done + ' 段' :
-      errors ? errors + ' 段失败' : done ? '已译 ' + done + ' 段' : '暂无可译内容';
+      errors ? errors + ' 段失败' : done ? '已译 ' + done + ' 段' :
+        session.full && !session.regions.length ? '未识别到正文' : '暂无可译内容';
     status.textContent = summary;
     trigger.title = '对读 · ' + summary + ' (' + modifier + ' S)';
     if (session) trigger.dataset.state = errors ? 'error' : queued ? 'busy' : 'active';
     else delete trigger.dataset.state;
     failure.hidden = !errors;
     failure.textContent = errors ? (paused || lastError) + ' · 点此重试' : '';
-    actionText.textContent = session ? '恢复原文' : '翻译本页';
+    actionText.textContent = session ? '恢复原文' : '翻译正文';
     google.setAttribute('aria-pressed', String(!activeApi()));
     openai.setAttribute('aria-pressed', String(!!activeApi()));
     notice.textContent = activeApi()
@@ -869,7 +1023,7 @@
     }
   }, true);
 
-  GM_registerMenuCommand('翻译本页 / 恢复原文', togglePage);
+  GM_registerMenuCommand('翻译正文 / 恢复原文', togglePage);
   GM_registerMenuCommand('打开对读设置', () => openPanel(true));
   GM_registerMenuCommand('隐藏 / 显示悬浮按钮', () => {
     showButton = !showButton;
