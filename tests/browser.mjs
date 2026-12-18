@@ -21,7 +21,7 @@ async function setup(t, html, settings = {}, url = 'https://reader.test/article'
   });
   page.setDefaultTimeout(5500);
   await page.route('**/*', route => route.fulfill({
-    contentType: 'text/html', body: '<!doctype html><body>' + html + '</body>',
+    contentType: 'text/html; charset=utf-8', body: '<!doctype html><body>' + html + '</body>',
   }));
   await page.goto(url);
   await page.evaluate(settings => {
@@ -640,6 +640,111 @@ test('layout classes above main do not hide the article or enable sidebars insid
   await toggle(page);
   await count(page, 1);
   assert.deepEqual(await sent(page), ['Article text']);
+});
+
+test('generic comment fields, semantic markup and nested replies work outside the article', async t => {
+  const page = await setup(t, `<main><article><p>Original article</p></article></main>
+    <section id="comments">
+      <h2>Comments</h2><p>Log in to join the discussion</p>
+      <div role="comment"><header>Author and date</header><p>First observation</p>
+        <div class="replies"><div data-reply-id="77">
+          <span class="username">Somebody</span><span class="replyText">Nested thought</span>
+          <div class="actions"><p>Share it</p></div>
+        </div></div>
+      </div>
+      <div itemscope itemtype="https://schema.org/Comment">
+        <span itemprop="author">Person</span><span itemprop="text">A useful example</span>
+      </div>
+      <li class="comment"><div class="comment-meta"><p>Yesterday</p></div>
+        <div class="comment-body"><p>Keep the <strong>important</strong> point</p><p>Another line</p></div>
+        <div class="reply"><a href="#">Reply to person</a></div>
+      </li>
+    </section>
+    <div data-testid="comment-content">Thanks</div>
+    <aside><div class="comment-text">Sidebar thread</div></aside>
+    <div class="related-comments"><div class="comment-body">A teaser from another discussion</div></div>
+    <section aria-label="相关推荐"><div data-comment-id="2">Another recommended post</div></section>
+    <section class="recommendations"><div role="comment"><p>Other post</p></div></section>`, ai);
+  await toggle(page);
+  await count(page,7);
+  assert.deepEqual((await sent(page)).sort(), ['Original article','First observation','Nested thought',
+    'A useful example','Keep the important point','Another line','Thanks'].sort());
+  assert.equal(await page.locator('span.replyText '+output).count(),1);
+  assert.equal(await page.locator('[itemprop=text] '+output).count(),1);
+  await toggle(page);
+  await count(page,0);
+});
+
+test('generic discussion detection combines headings or accessible names with repeated rows', async t => {
+  const page = await setup(t, `<article><p>Main article</p></article>
+    <section><h3>Comments (2)</h3><ul>
+      <li><p>First discussion item</p></li><li><p>Second discussion item</p></li>
+    </ul></section>
+    <section aria-label="评论区"><div role="listitem"><time>Last week</time><p>Third thought</p></div></section>
+    <section><h3>More stories</h3><ul><li><p>Related headline</p></li><li><p>Another teaser</p></li></ul></section>
+    <section class="comments"><p>Comments have been disabled</p></section>`);
+  await toggle(page);
+  await count(page,4);
+  assert.deepEqual((await sent(page)).sort(), ['First discussion item','Main article','Second discussion item','Third thought']);
+});
+
+test('discussion filters exclude controls, metadata, drafts and code while keeping mixed layouts', async t => {
+  const page = await setup(t, `<main><article><p>Article</p>
+      <div class="comment-actions"><p>Show all comments</p></div></article></main>
+    <div class="ads-and-comments"><div class="advertisement"><p>Advertising text</p></div>
+      <details class="all-comments" open><summary>Browse comments</summary>
+      <ol class="commentlist"><li class="comment byuser comment-author-example">
+        <div class="comment-author"><a href="#">Some author</a></div>
+        <div class="comment-content">
+          <p>Read <code>my_var</code> carefully.</p>
+          <div class="comment-time"><p>Three hours ago</p></div>
+          <p hidden>Not visible</p><p translate="no">Do not translate</p>
+          <form><p>Fill this form</p></form><div contenteditable="true"><p>Private draft</p></div>
+          <textarea>Another draft</textarea><pre>Code block here</pre>
+          <button>Reply now</button><span class="score">Seven votes</span>
+        </div>
+      </li></ol></details>
+    </div>`);
+  await toggle(page);
+  await count(page,2);
+  await page.waitForTimeout(300);
+  assert.deepEqual((await sent(page)).sort(), ['Article','Read ⟦1⟧ carefully.']);
+  assert.equal(await page.locator('.comment-content '+output).innerText(),'zh-CN Read my_var carefully.');
+});
+
+test('generic discussions support late loading, expansion, editing and removal', async t => {
+  const page = await setup(t,'<main><article><p>Main article</p></article></main>');
+  await toggle(page);
+  await count(page,1);
+  await page.locator('main').evaluate(el=>el.insertAdjacentHTML('beforeend',
+    '<section class="discussion"><details><summary>Show replies</summary><div role="comment"><p>Late comment</p></div></details></section>'));
+  await page.waitForTimeout(400);
+  assert.deepEqual(await sent(page),['Main article']);
+  await page.locator('summary').click();
+  await count(page,2);
+  await page.locator('details').evaluate(el=>el.insertAdjacentHTML('beforeend',
+    '<div data-comment-id="123"><div class="reply-body">Added reply</div></div>'));
+  await count(page,3);
+  await page.locator('.reply-body').evaluate(el=>el.textContent='Edited reply');
+  await page.locator(output).filter({hasText:'Edited reply'}).waitFor();
+  await page.locator('details').evaluate(el=>el.remove());
+  await count(page,1);
+  assert.deepEqual(await sent(page),['Main article','Late comment','Added reply','Edited reply']);
+});
+
+test('repeated anonymous replies become eligible together and inline edits are retranslated', async t => {
+  const page = await setup(t,`<article><p>Article</p></article>
+    <section aria-label="Discussion"><div><time>Recently</time><p>Anonymous reply</p></div></section>
+    <div class="comments" role="feed"><div role="comment"><span class="comment-copy">Original comment</span></div></div>`);
+  await toggle(page);
+  await count(page,2);
+  assert.deepEqual((await sent(page)).sort(), ['Article','Original comment']);
+  await page.locator('section').evaluate(el=>el.insertAdjacentHTML('beforeend',
+    '<div><time>Just now</time><p>Next reply</p><button>Vote</button></div>'));
+  await count(page,4);
+  await page.locator('.comment-copy').evaluate(el=>el.firstChild.data='Revised comment');
+  await page.locator(output).filter({hasText:'Revised comment'}).waitFor();
+  assert.deepEqual((await sent(page)).sort(), ['Anonymous reply','Article','Next reply','Original comment','Revised comment']);
 });
 
 const redditURL = 'https://www.reddit.com/r/PhD/comments/1hwv4cf/how_to_prepare_for_a_viva_if_you_want_to_pass/?rdt=48776';

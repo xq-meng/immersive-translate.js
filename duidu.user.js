@@ -2,7 +2,7 @@
 // @name         沉浸式翻译
 // @name:en      Immersive Translate
 // @namespace    urn:duidu:userscript
-// @version      0.9.0
+// @version      0.10.0
 // @description  只翻译网页正文，支持 Google 和 OpenAI 兼容接口。Alt+S 切换正文翻译，Alt+Q 切换当前段落。
 // @homepageURL  https://github.com/xq-meng/immersive-translate.js
 // @updateURL    https://raw.githubusercontent.com/xq-meng/immersive-translate.js/main/duidu.user.js
@@ -78,29 +78,48 @@
   const LANDMARK = [PROSE, MAIN, CONTENT].join(',');
   const EXTRA = [
     'aside,[role="banner"],[role="complementary"],[role="contentinfo"],[role="search"]',
-    '[role="dialog"],[role="comment"],[role="menubar"],[role="tablist"],[role="status"]',
-    '[itemprop~="comment"],[itemprop~="author"],[aria-modal="true"],address,time',
+    '[role="dialog"],[role="menubar"],[role="tablist"],[role="status"]',
+    '[itemprop~="author"],[aria-modal="true"],address,time',
     '.mw-editsection,.mw-references-wrap,.reflist,.navbox,.sistersitebox,.hatnote,.baseline-indicator',
     '.mw-parser-output section[aria-labelledby="Notes"],sup.reference,[role="doc-bibliography"]',
   ].join(',');
   const EXTRA_NAME = new RegExp('(?:^|[^a-z0-9])(?:' + [
     'sidebar|side-bar|right-rail|nav|navbar|navigation|menu|footer|site-header|masthead|topbar',
     'breadcrumbs?|toc|table-of-contents|pagination|toolbar|actions|byline|author|metadata|post-meta|article-meta',
-    'tags|share|sharing|social|comments?|replies|reply|discussion|disqus|related|recommend(?:ed|ations?)?',
+    'tags|share|sharing|social|related|recommend(?:ed|ations?)?',
     'suggestions?|read-next|more-stories|trending|popular-posts|ads?|advert(?:isement)?|adslot|sponsored',
     'promo|newsletter|subscribe|cookie|popup|modal|widget',
   ].join('|') + ')(?:[^a-z0-9]|$)', 'i');
 
-  function extra(el, aboveMain = false) {
-    if (el.matches(EXTRA)) return true;
-    if (/^(see[-_ ]also|external[-_ ]links|further[-_ ]reading|references|feedback)$/i.test(el.getAttribute('aria-labelledby'))) return true;
+  const COMMENT_ITEM = '[role="comment"],[itemprop~="comment"],[itemtype$="/Comment" i],[data-comment-id],[data-reply-id]';
+  const DISCUSSION_NAME = /(?:^|[^a-z0-9])(?:comments?|commentlist|replies|reply|discussion|disqus)(?:[^a-z0-9]|$)|评论|評論|留言|回复|回覆/i;
+  const DISCUSSION_HINT = [COMMENT_ITEM, ...['class','id','data-testid','aria-label','aria-labelledby'].flatMap(attr =>
+    ['comment','reply','replies','discussion','disqus','评论','評論','留言','回复','回覆'].map(word =>
+      '[' + attr + '*="' + word + '" i]'))].join(',');
+  const COMMENT_TEXT = /(?:^|[^a-z0-9])(?:comment|reply|discussion)[-_]+(?:text|body|content|copy|message|markdown)(?:[^a-z0-9]|$)/i;
+  const COMMENT_ROW = /(?:^|[\s_-])(?:comment|reply)(?:$|\s|[-_]+(?:item|entry|row|\d+)(?:$|[\s_-]))/i;
+  const COMMENT_UI = /(?:^|[^a-z0-9])(?:user(?:name)?|avatar|profile|date|time|timestamp|meta|header|actions?|controls?|votes?|score|likes?|badges?|permalink|count|sort|pagination|form|editor|composer|login|sign-in|load-more|show-more|reply-link)(?:[^a-z0-9]|$)/i;
+  const ROW = 'article,li,[role="article"],[role="listitem"]';
+  const DISCUSSION_TITLE = /^(?:\d+\s*)?(?:comments?|replies|discussion|评论区?|評論區?|留言|回复|回覆)(?:\s*[(（]?\d+[)）]?)?$/i;
+  const COMMENT_BLOCK = BLOCK + ',span';
+  const HEADINGS = 'h2,h3,h4,[role="heading"]';
+  const DISCUSSION_CANDIDATE = DISCUSSION_HINT + ',' + HEADINGS;
+  const EXTRA_LABEL = /^(相关推荐|推荐阅读|侧边栏|目录|广告|分享)$/;
+
+  function regionName(el, aboveMain = false) {
     // Layout wrappers often encode the state of a sibling nav or sidebar in their classes.
     const classes = el.getAttribute('class') || '';
-    const name = [el.matches('h1,h2,h3,h4,h5,h6') ? '' : el.id,
+    return [el.matches('h1,h2,h3,h4,h5,h6') ? '' : el.id,
       aboveMain ? classes.replace(/[-_](?:nav|sidebar)\b/gi, '') : classes,
-      el.getAttribute('data-testid'), el.getAttribute('aria-label')]
+      el.getAttribute('data-testid'), el.getAttribute('aria-label'), el.getAttribute('aria-labelledby')]
       .join(' ').replace(/([a-z])([A-Z])/g, '$1-$2').replace(/\b(?:has|with|no)[-_]sidebar\b/gi, '');
-    return EXTRA_NAME.test(name) || /^(评论区?|相关推荐|推荐阅读|侧边栏|目录|广告|分享)$/.test(el.getAttribute('aria-label'));
+  }
+
+  function extra(el, aboveMain = false) {
+    if (el.matches(EXTRA + ',' + COMMENT_ITEM)) return true;
+    if (/^(see[-_ ]also|external[-_ ]links|further[-_ ]reading|references|feedback)$/i.test(el.getAttribute('aria-labelledby'))) return true;
+    const name = regionName(el, aboveMain);
+    return EXTRA_NAME.test(name) || DISCUSSION_NAME.test(name) || EXTRA_LABEL.test(el.getAttribute('aria-label'));
   }
 
   function allowed(el, stopAt = document.body) {
@@ -111,6 +130,73 @@
       if (!aboveMain && node.matches('main,[role="main"]')) aboveMain = true;
     }
     return true;
+  }
+
+  function discussionRoot(el, roots) {
+    if (!roots.size) return null;
+    for (let node = el; node; node = node.parentElement) if (roots.has(node)) return node;
+    return null;
+  }
+
+  function inlineComment(el) {
+    return el.matches('span') && (el.matches('[itemprop~="text"]') || COMMENT_TEXT.test(regionName(el)));
+  }
+
+  function findDiscussions() {
+    const roots = new Set();
+    for (const el of document.body.querySelectorAll(DISCUSSION_CANDIDATE)) {
+      if (discussionRoot(el, roots) || el.matches(EXCLUDED + ',a,header,summary,h1')) continue;
+      if (el.matches(HEADINGS)) {
+        const list = el.nextElementSibling;
+        if (list?.matches('ul,ol,section,div,[role="list"]') &&
+            DISCUSSION_TITLE.test(el.firstChild?.textContent?.trim()) && list.querySelector(ROW + ',time,[rel="author"]')) roots.add(list);
+        continue;
+      }
+      const name = regionName(el);
+      if (el.matches(COMMENT_ITEM) || (DISCUSSION_NAME.test(name) && !COMMENT_UI.test(name) && !EXTRA_NAME.test(name))) {
+        roots.add(el);
+      }
+    }
+    return roots;
+  }
+
+  // A thread label locates candidates, but is not enough to translate its whole
+  // subtree. Look for an explicit text field, a comment item, or repeated rows.
+  function discussionText(el, root) {
+    if (!el.isConnected || el.closest(EXCLUDED + ',header,summary,details:not([open]),a,[rel="author"]')) return false;
+    const feed = el.closest('[role="feed"]');
+    if (feed && feed !== root && !root.contains(feed)) return false;
+    let field = false, item = false, row = false, list = false, aboveMain = false, outside = false;
+    for (let node = el; node && node !== document.body; node = node.parentElement) {
+      if (node.matches(EXTRA) || EXTRA_LABEL.test(node.getAttribute('aria-label'))) return false;
+      let name = regionName(node, aboveMain);
+      // Some lists put the author's identifier on the entire row. An author
+      // label inside the row is still excluded by the normal metadata rules.
+      if (node.matches(ROW) && COMMENT_ROW.test(name)) name = name.replace(/\b(?:comment|reply)-author-\S+/gi, '');
+      if (COMMENT_UI.test(name)) return false;
+      // A layout class can describe several adjacent columns at once. Only
+      // let a distinct inner discussion override such a mixed wrapper.
+      if (EXTRA_NAME.test(name)) {
+        const mixedLayout = outside && list &&
+          DISCUSSION_NAME.test(name) && !/sidebar|side-bar|right-rail|recommend|sponsored/i.test(name);
+        if (!mixedLayout) return false;
+      }
+      if (!outside) {
+        if (node.matches('ol,ul,[role="list"]')) list = true;
+        if (node.matches(COMMENT_ITEM) || COMMENT_ROW.test(name)) item = true;
+        if (COMMENT_TEXT.test(name) || node.matches('[itemprop~="text"]')) field = true;
+        if (!field && !item && !row && node !== root) {
+          const peers = node.matches(ROW) ? ROW : node.matches('div') ? 'div' : '';
+          const repeated = peers && (node.previousElementSibling?.matches(peers) || node.nextElementSibling?.matches(peers));
+          if (peers === ROW || repeated) {
+            row = (peers === ROW && repeated) || !!node.querySelector('time,[itemprop~="author"],[rel="author"]');
+          }
+        }
+        if (node === root) outside = true;
+      }
+      if (node.matches('main,[role="main"]')) aboveMain = true;
+    }
+    return field || item || row;
   }
 
   // Score original, non-link prose only. Injected translations must never affect selection.
@@ -137,13 +223,13 @@
   }
 
   // Pages without landmarks: prefer a cluster of paragraphs over scattered UI text.
-  function inferContent() {
+  function inferContent(discussions) {
     const scores = new Map();
     function add(el, weight) {
       scores.set(el, (scores.get(el) || 0) + weight);
     }
     for (const p of document.querySelectorAll('p,blockquote')) {
-      if (!allowed(p) || p.closest('header,a') || !visible(p)) continue;
+      if (discussionRoot(p, discussions) || !allowed(p) || p.closest('header,a') || !visible(p)) continue;
       const size = proseSize(p);
       if (size < 2) continue;
       const container = p.parentElement;
@@ -153,7 +239,7 @@
     }
     if (!scores.size) {
       for (const el of document.querySelectorAll('div,section')) {
-        if (el.querySelector('div,section') || el.closest('header,a') || !allowed(el) || !visible(el)) continue;
+        if (el.querySelector('div,section') || el.closest('header,a') || discussionRoot(el, discussions) || !allowed(el) || !visible(el)) continue;
         const size = proseSize(el);
         if (size < 60) continue;
         add(el, size);
@@ -200,7 +286,7 @@
     return allowed(el, body);
   }
 
-  function mainRegions(postId) {
+  function mainRegions(postId, discussions) {
     if (postId) {
       // The feed and recommendations can remain mounted while the post is loading.
       const post = document.getElementById(postId);
@@ -210,7 +296,7 @@
       return [title, body].filter(el => el && allowed(el)).concat(trees);
     }
     const candidates = (root, selector) => [...root.querySelectorAll(selector)].filter(el =>
-      allowed(el) && (visible(el) || getComputedStyle(el).display === 'contents'));
+      !discussionRoot(el, discussions) && allowed(el) && (visible(el) || getComputedStyle(el).display === 'contents'));
     const main = strongest(candidates(document.body, MAIN));
     const area = main || document.body;
     const articles = candidates(area, PROSE).filter(el => !el.parentElement.closest(PROSE));
@@ -220,7 +306,7 @@
       regions = feed && articles.every(el => feed.contains(el)) ? articles : [strongest(articles)];
     } else {
       const content = strongest(candidates(area, CONTENT)) || main;
-      regions = content ? [content] : inferContent();
+      regions = content ? [content] : inferContent(discussions);
     }
     // A document title often precedes the article, for example on wiki pages.
     if (regions.length === 1 && !regions[0].matches('h1') && !regions[0].querySelector('h1')) {
@@ -247,9 +333,9 @@
     return true;
   }
 
-  function readBlock(el, manual = false) {
+  function readBlock(el, manual = false, discussion = false) {
     if (!el.isConnected || el.closest(EXCLUDED) || !visible(el)) return [];
-    const outsideArticle = !manual && !el.closest(PROSE) && !(REDDIT && el.closest(COMMENT_BODY));
+    const outsideArticle = !manual && !discussion && !el.closest(PROSE) && !(REDDIT && el.closest(COMMENT_BODY));
     const generic = outsideArticle && el.matches('div,li,td,th,section,main,body');
     if (outsideArticle && el.closest('header') && !el.matches('h1')) return [];
     if (generic) {
@@ -261,9 +347,10 @@
     function read(node) {
       if (node.nodeType === Node.TEXT_NODE) {
         raw += node.data;
-        if (generic && /\p{L}/u.test(node.data) && !node.parentElement.closest('a')) hasProse = true;
+        if ((generic || discussion) && /\p{L}/u.test(node.data) && !node.parentElement.closest('a')) hasProse = true;
       } else if (node.nodeType === Node.ELEMENT_NODE) {
         if (node.matches(SKIP + ',' + boundary) || (!manual && extra(node))) return;
+        if (discussion && (COMMENT_UI.test(regionName(node)) || inlineComment(node) || node.matches('[rel="author"]'))) return;
         if (node.tagName === 'BR') { raw += '\n'; return; }
         if (!visible(node) && getComputedStyle(node).display !== 'contents') return;
         if (node.matches(LITERAL)) {
@@ -278,7 +365,8 @@
       const text = raw.replace(/\s+/g, ' ').trim();
       // Avoid file names, badges and navigation links outside article text.
       const label = generic && text.length < 40 && (!hasProse || /^[\w./-]+$/.test(text));
-      if (!label && needsTranslation(text)) parts.push({ text, end, literals });
+      const control = discussion && /^(?:reply|report|share|like|upvote|downvote|sort by|show more replies|回复|举报|点赞|分享)$/i.test(text);
+      if (!label && !control && (!discussion || hasProse) && needsTranslation(text)) parts.push({ text, end, literals });
       raw = '';
       literals = [];
       hasProse = false;
@@ -785,6 +873,7 @@
       this.controller = new AbortController();
       this.near = new Set();
       this.regions = [];
+      this.discussions = new Set();
       this.manual = new Set();
       this.exceptions = new Set();
       this.records = new Map();
@@ -808,7 +897,7 @@
         subtree: true, childList: true, characterData: true,
         attributes: true, attributeOldValue: true,
         attributeFilter: ['hidden', 'open', 'aria-hidden', 'translate', 'contenteditable', 'role', 'class', 'id',
-          'aria-label', 'aria-labelledby', 'itemprop', 'data-testid',
+          'aria-label', 'aria-labelledby', 'itemprop', 'itemtype', 'data-testid', 'data-comment-id', 'data-reply-id',
           ...(REDDIT ? ['slot', 'post-id', 'postid', 'collapsed', 'is-comment-deleted'] : [])],
       });
       if (full && REDDIT) window.navigation?.addEventListener('currententrychange', () => this.changed([]),
@@ -818,6 +907,8 @@
 
     inContent(el) {
       if (REDDIT && this.postId !== redditPostId()) return false;
+      const discussion = discussionRoot(el, this.discussions);
+      if (discussion) return discussionText(el, discussion);
       const region = this.regions.find(root => root.contains(el));
       if (!region) return false;
       return this.postId && region.matches('shreddit-comment-tree')
@@ -826,7 +917,11 @@
 
     selectContent() {
       this.postId = redditPostId();
-      const regions = mainRegions(this.postId);
+      // Keep discussion roots separate from prose scoring, even when they
+      // are siblings of the article. Nested replies share the same observer.
+      if (!REDDIT) this.discussions = findDiscussions();
+      const regions = mainRegions(this.postId, this.discussions);
+      regions.push(...this.discussions);
       if (regions.length === this.regions.length && regions.every((el, i) => el === this.regions[i])) return;
       this.regions = regions;
       this.viewport.disconnect();
@@ -835,6 +930,14 @@
     }
 
     scan(root) {
+      if (discussionRoot(root, this.discussions)) {
+        const observe = el => {
+          if (!el.matches('span') || inlineComment(el)) this.viewport.observe(el);
+        };
+        if (root.matches(COMMENT_BLOCK)) observe(root);
+        for (const el of root.querySelectorAll(COMMENT_BLOCK)) observe(el);
+        return;
+      }
       // Observe only the text slots, including replies inserted after expansion.
       if (this.postId && root.closest('shreddit-comment-tree') && !root.closest(COMMENT_BODY)) {
         for (const body of root.querySelectorAll(COMMENT_BODY)) this.scan(body);
@@ -853,30 +956,43 @@
         if (m.type === 'attributes' && ['class', 'id'].includes(m.attributeName) &&
             !(this.postId && m.attributeName === 'id') &&
             !el.matches(LANDMARK) && !this.regions.includes(el) && !extra(el) &&
-            !EXTRA_NAME.test(m.oldValue || '')) continue;
+            !EXTRA_NAME.test(m.oldValue || '') && !DISCUSSION_NAME.test(m.oldValue || '') &&
+            !discussionRoot(el, this.discussions)) continue;
         if (m.type === 'childList') {
           const nodes = [...m.addedNodes, ...m.removedNodes];
           if (nodes.every(n => n.nodeType === 1 && n.matches(OWN))) continue;
           for (const n of m.removedNodes) {
             if (n.nodeType !== 1 || n.isConnected || !this.full) continue;
             this.viewport.unobserve(n);
-            for (const child of n.querySelectorAll(BLOCK)) this.viewport.unobserve(child);
+            for (const child of n.querySelectorAll(this.discussions.size ? COMMENT_BLOCK : BLOCK)) this.viewport.unobserve(child);
           }
           for (const n of m.addedNodes) {
-            if (n.nodeType === 1) this.roots.add(n);
+            if (n.nodeType === 1) {
+              this.roots.add(n);
+              // A second row can turn an ambiguous first item into a discussion.
+              if (n.matches(ROW + ',div') && discussionRoot(el, this.discussions)) {
+                for (const sibling of [n.previousElementSibling, n.nextElementSibling]) {
+                  if (sibling?.matches(ROW + ',div')) this.roots.add(sibling);
+                }
+              }
+            }
           }
         }
         if (m.type === 'attributes') this.roots.add(el);
-        const block = el.closest(BLOCK);
+        const block = this.discussions.size && inlineComment(el) ? el : el.closest(BLOCK);
         if (block) this.dirty.add(block);
       }
       if (this.timer || (!this.roots.size && !this.dirty.size)) return;
       this.timer = setTimeout(() => {
         this.timer = null;
         if (this.full && (!this.regions.length || this.regions.some(el =>
-            el.matches('shreddit-comment-tree') ? !el.isConnected : !allowed(el)) ||
-            [...this.roots].some(el => this.regions.includes(el) || el.matches(LANDMARK) || el.querySelector(LANDMARK) ||
-              !this.regions.some(root => root.contains(el))))) this.selectContent();
+            this.discussions.has(el) || el.matches('shreddit-comment-tree') ? !el.isConnected : !allowed(el)) ||
+            [...this.roots].some(el => {
+              if (this.regions.includes(el)) return true;
+              if (discussionRoot(el, this.discussions)) return false;
+              return el.matches(LANDMARK) || el.querySelector(LANDMARK) || !this.regions.some(root => root.contains(el)) ||
+                (!REDDIT && (el.matches(DISCUSSION_CANDIDATE) || el.querySelector(DISCUSSION_CANDIDATE)));
+            }))) this.selectContent();
         for (const el of this.records.keys()) {
           if (!el.isConnected || (!this.manual.has(el) && !this.inContent(el))) this.forget(el);
         }
@@ -915,7 +1031,7 @@
         if (old) this.forget(el);
         return;
       }
-      const parts = readBlock(el, this.manual.has(el));
+      const parts = this.read(el);
       if (old && unchanged(old.parts, parts) && old.nodes.every(n => n.isConnected)) return;
       this.forget(el);
       if (!parts.length) return;
@@ -925,17 +1041,22 @@
       updateUI();
     }
 
+    read(el) {
+      const manual = this.manual.has(el);
+      return readBlock(el, manual, !manual && !!discussionRoot(el, this.discussions));
+    }
+
     async run(record) {
       this.work.add(record);
       const { el, parts } = record;
       const current = () => session === this && this.records.get(el) === record &&
         (this.manual.has(el) ? el.isConnected : this.inContent(el));
-      const stillNeeded = () => current() && unchanged(parts, readBlock(el, this.manual.has(el)));
+      const stillNeeded = () => current() && unchanged(parts, this.read(el));
       try {
         const values = await Promise.all(parts.map(part =>
           this.batches.translate(part.text, stillNeeded)));
         if (!current()) return;
-        if (!unchanged(parts, readBlock(el, this.manual.has(el)))) return this.refresh(el);
+        if (!unchanged(parts, this.read(el))) return this.refresh(el);
         parts.forEach((part, i) => {
           const node = render(part, values[i]);
           if (node) record.nodes.push(node);
