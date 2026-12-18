@@ -2,7 +2,7 @@
 // @name         沉浸式翻译
 // @name:en      Immersive Translate
 // @namespace    urn:duidu:userscript
-// @version      0.11.0
+// @version      0.12.0
 // @description  自动翻译网页正文和评论，默认跳过简繁中文和未标注语言的页面。支持 Google 和 OpenAI 兼容接口。Alt+S 切换正文翻译，Alt+Q 切换当前段落。
 // @homepageURL  https://github.com/xq-meng/immersive-translate.js
 // @updateURL    https://raw.githubusercontent.com/xq-meng/immersive-translate.js/main/duidu.user.js
@@ -68,6 +68,8 @@
   const storedExclusions = GM_getValue('excludedLanguages', initialExclusions);
   const excludedLanguages = new Set((Array.isArray(storedExclusions) ? storedExclusions : initialExclusions)
     .filter(key => Object.hasOwn(sourceLanguages, key)));
+  const hostname = location.hostname.toLowerCase().replace(/\.$/, '');
+  let excludedDomains = readDomains();
   let pageLanguage = detectPageLanguage(), automatic = true;
 
   // Read only inline content owned by the current block. Nested blocks get their own turn.
@@ -1143,8 +1145,35 @@
     for (const tab of settingsTabs) tab.sync();
   }
 
+  // Store only a canonical hostname, even when a full link was pasted.
+  function normalizeDomain(value) {
+    if (typeof value !== 'string') return '';
+    const input = value.trim().replace(/^https?:\/\//i, '');
+    const authority = input.split(/[/?#]/, 1)[0];
+    if (!authority || /[\s@%*\\]/.test(authority)) return '';
+    let host;
+    try { host = new URL('https://' + authority).hostname.replace(/\.$/, ''); }
+    catch { return ''; }
+    if (host === 'localhost' || host.startsWith('[')) return host;
+    if (host.length > 253 || !host.includes('.') || /^\d+$/.test(authority)) return '';
+    return host.split('.').every(label => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label)) ? host : '';
+  }
+
+  function readDomains() {
+    const values = GM_getValue('excludedDomains', []);
+    return new Set(Array.isArray(values) ? values.map(normalizeDomain).filter(Boolean) : []);
+  }
+
+  function blockedBy() {
+    for (const domain of excludedDomains) {
+      if (hostname === domain || hostname.endsWith('.' + domain)) return domain;
+    }
+    return '';
+  }
+
   function applyAutomatic(restart = false) {
-    const enabled = (siteAuto ?? defaultTranslate) && !!pageLanguage && !excludedLanguages.has(pageLanguage);
+    const enabled = (siteAuto ?? defaultTranslate) && !!pageLanguage &&
+      !excludedLanguages.has(pageLanguage) && !blockedBy();
     if (restart || enabled !== !!session) setPage(enabled);
   }
 
@@ -1355,10 +1384,17 @@
     .switch:checked::after {transform:translateX(16px)}
     .exclude {margin-top:18px;border-top:1px solid var(--border);padding-top:15px}
     .chips {display:flex;gap:7px;flex-wrap:wrap;margin:10px 0}
-    .chips button {display:flex;align-items:center;gap:5px;padding:5px 9px;background:var(--tint);color:var(--green);font-size:13px}
+    .chips button {display:flex;align-items:center;gap:5px;padding:5px 9px;background:var(--tint);color:var(--green);
+      font-size:13px;max-width:100%;overflow-wrap:anywhere;text-align:left}
+    .chips svg {flex-shrink:0}
     .chips button:hover {box-shadow:inset 0 0 0 1px var(--green)}
     .chips:empty {display:none}
     .addLanguage {display:block;width:100%;margin-top:10px}
+    .domainForm {display:flex;gap:8px;margin-top:10px}
+    .domainForm .field {flex:1;margin:0;font-family:inherit}
+    .domainForm button {padding:8px 16px;background:#087563;color:white}
+    .domainError {color:var(--error);font-size:13px;margin-top:8px}
+    .domainError:empty {display:none}
     .siteMode {width:140px}
     .status {margin-top:18px;border-top:1px solid var(--border);padding-top:15px}
     .keys {gap:4px}
@@ -1401,6 +1437,8 @@
   // The tab contains only the local view code. Keep stored keys and GM calls in
   // the userscript, and give every new tab its own unguessable channel.
   function openSettings() {
+    excludedDomains = readDomains();
+    if (automatic) applyAutomatic();
     const name = 'immersive-' + crypto.getRandomValues(new Uint32Array(4)).join('-');
     const channel = new BroadcastChannel(name);
     const html = `<!doctype html><html lang="zh-CN"><meta charset="utf-8">
@@ -1422,6 +1460,7 @@
       if (resetService) { savedApi = GM_getValue('api', null); revision++; }
       send('preferences', {
         style, font, target, siteAuto, defaultTranslate, pageLanguage, excludedLanguages:[...excludedLanguages],
+        excludedDomains:[...excludedDomains], blockedBy:blockedBy(),
         resetService, force, revision, enabled:!!activeApi() && !!savedApi,
         saved:savedApi && {base:savedApi.base, model:savedApi.model, hasKey:!!savedApi.key},
       });
@@ -1502,6 +1541,21 @@
         else excludedLanguages.delete(data);
         GM_setValue('excludedLanguages', [...excludedLanguages]);
         changeAutomation(type === 'include' && data === pageLanguage);
+      } else if (type === 'excludeDomain' || type === 'includeDomain') {
+        const domain = normalizeDomain(data);
+        if (!domain) return send('domainResult', {error:'请输入有效域名，例如 example.com'});
+        const wasBlocked = blockedBy();
+        // Keep edits made from settings attached to another web page.
+        excludedDomains = readDomains();
+        if (type === 'excludeDomain' && excludedDomains.has(domain)) {
+          send('domainResult', {error:'该域名已在列表中'});
+        } else {
+          if (type === 'excludeDomain') excludedDomains.add(domain);
+          else excludedDomains.delete(domain);
+          GM_setValue('excludedDomains', [...excludedDomains]);
+          send('domainResult', type === 'excludeDomain' ? {added:data} : {});
+        }
+        changeAutomation(wasBlocked && !blockedBy());
       } else if (type === 'provider' && ['google','openai'].includes(data)) {
         switchProvider(data);
       } else if (type === 'save') {
@@ -1642,6 +1696,29 @@
     };
     make(exclude, 'p', 'notice', '这些语言和未标注语言的页面只支持手动翻译。');
 
+    const websites = make(automation, 'div', 'exclude');
+    const domainRow = make(websites, 'div', 'row');
+    const domainLabel = make(domainRow, 'label', '', '不翻译的网站');
+    const addCurrent = make(domainRow, 'button', 'link', '添加本站');
+    const domains = make(websites, 'div', 'chips');
+    const domainForm = make(websites, 'form', 'domainForm');
+    const domainInput = make(domainForm, 'input', 'field');
+    domainLabel.htmlFor = domainInput.id = 'domain';
+    domainInput.placeholder = 'example.com';
+    domainInput.inputMode = 'url';
+    domainInput.autocapitalize = 'none';
+    domainInput.autocomplete = 'off';
+    domainInput.spellcheck = false;
+    make(domainForm, 'button', '', '添加');
+    const domainError = make(websites, 'p', 'domainError');
+    domainError.setAttribute('role', 'alert');
+    make(websites, 'p', 'notice', '添加后，该域名及其子域名仅支持手动翻译。');
+    domainInput.oninput = () => { domainError.textContent = ''; };
+    domainForm.onsubmit = event => {
+      event.preventDefault();
+      send('excludeDomain', domainInput.value);
+    };
+
     const site = card(right, '当前网站', 'M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0M3 12h18M12 3c-5 5-5 13 0 18 5-5 5-13 0-18');
     const origin = make(site, 'div', 'origin');
     const modeRow = make(site, 'label', 'row');
@@ -1677,6 +1754,17 @@
       styleText(preview, style, fonts[font].family);
     }
 
+    function renderChips(container, values, action, labels) {
+      container.replaceChildren();
+      for (const key of values) {
+        const label = labels ? labels[key] : key;
+        const remove = make(container, 'button', '', label);
+        remove.setAttribute('aria-label', '移除' + label);
+        icon(remove, 'M6 6l12 12M18 6 6 18', 14);
+        remove.onclick = () => send(action, key);
+      }
+    }
+
     function automationPreferences(data) {
       const {defaultTranslate, siteAuto, pageLanguage, excludedLanguages} = data;
       defaultSwitch.checked = defaultTranslate;
@@ -1685,18 +1773,14 @@
       autoHint.textContent = '开启后，网页正文和评论会自动发送至 ' + destination + '。' +
         (enabled ? '使用 API 可能产生费用。' : '');
       const language = sourceLanguages[pageLanguage] || pageLanguage;
-      if (!language) siteHint.textContent = '网页未标注有效语言，本页仅手动翻译。';
+      if (data.blockedBy) siteHint.textContent = '已排除 ' + data.blockedBy + '，本页仅手动翻译。';
+      else if (!language) siteHint.textContent = '网页未标注有效语言，本页仅手动翻译。';
       else if (excludedLanguages.includes(pageLanguage)) siteHint.textContent = '已排除' + language + '，本页仅手动翻译。';
       else siteHint.textContent = '网页语言为' + language + '，' +
         ((siteAuto ?? defaultTranslate) ? '自动翻译已开启。' : '仅手动翻译。');
-      chips.replaceChildren();
-      for (const key of excludedLanguages) {
-        const label = sourceLanguages[key];
-        const remove = make(chips, 'button', '', label);
-        remove.setAttribute('aria-label', '移除' + label);
-        icon(remove, 'M6 6l12 12M18 6 6 18', 14);
-        remove.onclick = () => send('include', key);
-      }
+      renderChips(chips, excludedLanguages, 'include', sourceLanguages);
+      renderChips(domains, data.excludedDomains, 'includeDomain');
+      addCurrent.hidden = !!data.blockedBy;
       addLanguage.replaceChildren();
       make(addLanguage, 'option', '', '＋ 添加语言').value = '';
       for (const [key, label] of Object.entries(sourceLanguages)) {
@@ -1773,6 +1857,7 @@
     channel.onmessage = ({data:{type, data}}) => {
       if (type === 'init') {
         origin.textContent = data.host;
+        addCurrent.onclick = () => send('excludeDomain', data.host);
         sourceLanguages = data.sourceLanguages;
         for (const [key, name] of Object.entries(data.languages)) make(languageSelect, 'option', '', name).value = key;
         fonts = data.fonts;
@@ -1801,6 +1886,9 @@
           revision = data.revision;
           showService(enabled);
         }
+      } else if (type === 'domainResult') {
+        domainError.textContent = data.error || '';
+        if (data.added === domainInput.value) domainInput.value = '';
       } else if (type === 'result') {
         test.disabled = false;
         test.textContent = '测试连接';

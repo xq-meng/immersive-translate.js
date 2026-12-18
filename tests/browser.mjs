@@ -460,6 +460,111 @@ test('fresh defaults translate foreign articles, persist exceptions and sync the
   await count(page,1);
 });
 
+test('domain exclusions save only the hostname, sync across settings and take precedence over site and service choices', async t => {
+  const page = await loadPage(t, '<article><p>Example article</p></article>',
+    {api, 'auto:https://docs.example.test':true}, 'https://docs.example.test/first', 'en');
+  await count(page,1);
+  const prefs = await openSettings(page);
+  const other = await openSettings(page);
+  const input = prefs.getByLabel('不翻译的网站');
+  await input.fill('  HTTPS://Example.Test.:8443/private/path?query=123#text  ');
+  await input.press('Enter');
+  await count(page,0);
+  await button(other,'移除example.test').waitFor();
+  assert.equal(await input.inputValue(),'');
+  assert.deepEqual(await page.evaluate(() => settings.excludedDomains), ['example.test']);
+  assert.equal(await prefs.getByLabel('本站翻译方式').inputValue(),'on');
+  await prefs.getByText('已排除 example.test，本页仅手动翻译。').waitFor();
+  assert.equal(await button(prefs,'添加本站').isVisible(),false);
+  await button(prefs,'OpenAI 兼容').click();
+  await prefs.getByLabel('本站翻译方式').selectOption('on');
+  await page.locator('article p').evaluate(el => el.textContent = 'New text');
+  await page.waitForTimeout(350);
+  assert.deepEqual(await sent(page), ['Example article']);
+  await button(other,'移除example.test').click();
+  await count(page,1);
+  assert.equal((await requests(page)).at(-1).body.model,'test-model');
+  assert.deepEqual(await page.evaluate(() => settings.excludedDomains), []);
+  await input.fill('unfinished.test');
+  await button(prefs,'添加本站').click();
+  await count(page,0);
+  await button(other,'移除docs.example.test').waitFor();
+  assert.equal(await input.inputValue(),'unfinished.test');
+  assert.deepEqual(await page.evaluate(() => settings.excludedDomains), ['docs.example.test']);
+  await menuToggle(page);
+  await count(page,1);
+  await menuToggle(page);
+  await count(page,0);
+});
+
+test('a saved domain matches itself and child hosts across ports, with no partial or parent matches', async t => {
+  const settings = {excludedDomains:['docs.example.test']};
+  const read = host => loadPage(t,'<p>Example paragraph</p>',settings,'http://' + host + '/page','en');
+  for (const host of ['docs.example.test','v2.api.docs.example.test:8000','docs.example.test.']) {
+    const page = await read(host);
+    await page.waitForTimeout(250);
+    assert.deepEqual(await menuLabels(page), ['翻译正文','打开设置']);
+    assert.deepEqual(await sent(page), []);
+    await menuToggle(page);
+    await count(page,1);
+    assert.deepEqual(await sent(page), ['Example paragraph']);
+  }
+  for (const host of ['example.test','mail.example.test','mydocs.example.test','docs.example.test.other.test']) {
+    await count(await read(host),1);
+  }
+});
+
+test('invalid and duplicate hosts are not saved, long and international domains fit a narrow settings page', async t => {
+  const page = await setup(t,'<p>Example paragraph</p>');
+  const prefs = await openSettings(page);
+  await prefs.setViewportSize({width:350,height:720});
+  const input = prefs.getByLabel('不翻译的网站');
+  const add = async value => {
+    await input.fill(value);
+    await button(prefs,'添加').click();
+  };
+  for (const value of ['not a domain','*.example.test','user@example.test','file:///private','example..test','-bad.test','https://']) {
+    await add(value);
+    await prefs.getByText('请输入有效域名，例如 example.com').waitFor();
+  }
+  assert.equal(await page.evaluate(() => settings.excludedDomains),undefined);
+  const long = 'a'.repeat(63) + '.test';
+  await add(long);
+  await button(prefs,'移除' + long).waitFor();
+  assert.ok(await prefs.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+  await add('https://' + long.toUpperCase() + ':80/path');
+  await prefs.getByText('该域名已在列表中').waitFor();
+  assert.deepEqual(await page.evaluate(() => settings.excludedDomains), [long]);
+  await add('例子.测试');
+  const host = new URL('https://例子.测试/').hostname;
+  await button(prefs,'移除' + host).waitFor();
+  assert.deepEqual(await page.evaluate(() => settings.excludedDomains), [long,host]);
+  assert.deepEqual(await sent(page), []);
+});
+
+test('adding the current domain aborts automatic requests and keeps unrelated edits from other pages', async t => {
+  const page = await loadPage(t,'<article><p>In flight</p></article>',ai,undefined,'zh');
+  const prefs = await openSettings(page);
+  await page.evaluate(() => {
+    settings.excludedDomains = ['other.test'];
+    window.delay = 750;
+    document.documentElement.lang = 'en';
+  });
+  await page.waitForFunction(() => calls.length === 1);
+  await button(prefs,'添加本站').click();
+  await page.waitForFunction(() => calls[0].aborted);
+  await button(prefs,'移除other.test').waitFor();
+  assert.deepEqual(await page.evaluate(() => settings.excludedDomains), ['other.test','reader.test']);
+  await page.waitForTimeout(800);
+  assert.deepEqual(await menuLabels(page), ['翻译正文','打开设置']);
+  assert.equal(await page.locator(output).count(), 0);
+  await page.evaluate(() => document.documentElement.lang = 'zh-TW');
+  await button(prefs,'移除reader.test').click();
+  await button(prefs,'添加本站').waitFor();
+  assert.deepEqual(await page.evaluate(() => settings.excludedDomains), ['other.test']);
+  assert.equal((await sent(page)).length,1);
+});
+
 test('excluding the current language cancels the pending request and discards late responses', async t => {
   const page = await loadPage(t, '<article><p>Pending translation</p></article>', ai, undefined, 'zh');
   const prefs = await openSettings(page);
