@@ -32,12 +32,16 @@ async function setup(t, html, settings = {}) {
     window.GM_getValue = (key, fallback) => settings[key] ?? fallback;
     window.GM_setValue = (key, value) => settings[key] = value;
     window.GM_xmlhttpRequest = options => {
-      const text = new URLSearchParams(options.data).get('q');
+      const body = options.headers['Content-Type'] === 'application/json' ? JSON.parse(options.data) : null;
+      const text = body ? body.messages[1].content : new URLSearchParams(options.data).get('q');
       const lang = new URL(options.url).searchParams.get('tl');
-      const info = { text, lang, aborted: false };
+      const { url, method, headers, anonymous, redirect } = options;
+      const info = { text, lang, aborted: false, body, url, method, headers, anonymous, redirect };
       calls.push(info);
       const status = window.statusCode || 200;
-      const responseText = JSON.stringify([[[lang + ' ' + text, text]]]);
+      const responseText = window.reply ?? JSON.stringify(body
+        ? { choices: [{ message: { content: body.model + ' ' + text } }] }
+        : [[[lang + ' ' + text, text]]]);
       setTimeout(() => options.onload({ responseText, status }), window.delay || 10);
       return { abort() { info.aborted = true; options.onabort(); } };
     };
@@ -173,4 +177,151 @@ test('repo layout skips file links and toolbar labels while keeping README prose
   await count(page, 3);
   await page.waitForTimeout(400);
   assert.deepEqual((await sent(page)).sort(), ['Getting started','Read the full guide.','Translation']);
+});
+
+const button = (page, name) => page.getByRole('button', { name, exact: true });
+const api = { base: 'https://translate.test/v1/', model: 'test-model', key: 'dummy-key' };
+
+async function enterApi(page, config = api) {
+  await page.getByLabel('Base URL').fill(config.base);
+  await page.getByLabel('模型名称').fill(config.model);
+  if (config.key) {
+    page.once('dialog', async dialog => {
+      assert.equal(dialog.type(), 'prompt');
+      assert.equal(dialog.defaultValue(), '');
+      assert.ok(dialog.message().includes(new URL(config.base).host));
+      await dialog.accept(config.key);
+    });
+    await button(page, '填入').click();
+  }
+}
+
+test('configure, probe with sample only, save, translate and switch with separate caches', async t => {
+  const page = await setup(t, '<p>Run <code>example()</code> here.</p>');
+  await page.locator('.trigger').click();
+  await button(page, 'OpenAI 兼容').click();
+  await enterApi(page);
+  await button(page, '测试连接').click();
+  await page.getByText(/连接成功/).waitFor();
+  assert.deepEqual(await sent(page), ['Hello, world!']);
+  assert.deepEqual(await page.evaluate(() => settings), {});
+  await button(page, '保存并启用').click();
+  await page.locator('.action').click();
+  await count(page, 1);
+  assert.equal(await page.locator(output).innerText(), 'test-model Run example() here.');
+  const call = await page.evaluate(() => calls[1]);
+  assert.equal(call.url, 'https://translate.test/v1/chat/completions');
+  assert.equal(call.method, 'POST');
+  assert.equal(call.redirect, 'error');
+  assert.equal(call.anonymous, true);
+  assert.equal(call.headers.Authorization, 'Bearer dummy-key');
+  assert.equal(call.body.model, 'test-model');
+  assert.equal(call.body.stream, false);
+  assert.equal(call.body.messages[0].role, 'system');
+  assert.match(call.body.messages[0].content, /zh-CN/);
+  assert.deepEqual(call.body.messages[1], { role: 'user', content: 'Run ⟦1⟧ here.' });
+  assert.ok(!JSON.stringify(call.body).includes(api.key));
+  assert.ok(!(await page.locator('.ui').innerHTML()).includes(api.key));
+  assert.deepEqual(await page.evaluate(() => settings), { provider:'openai', api });
+  await button(page, 'Google 翻译').click();
+  await count(page, 1);
+  assert.equal(await page.locator(output).innerText(), 'zh-CN Run example() here.');
+  assert.equal(await page.evaluate(() => calls[2].headers.Authorization), undefined);
+  await button(page, 'OpenAI 兼容').click();
+  await page.locator(output).filter({hasText:'test-model'}).waitFor();
+  assert.equal((await sent(page)).length, 3);
+  await page.locator('select').selectOption('ja');
+  await page.locator(output + '[lang="ja"]').waitFor();
+  assert.match(await page.evaluate(() => calls[3].body.messages[0].content), /日本語/);
+  await button(page, 'API 设置').click();
+  await page.getByLabel('模型名称').fill('new-model');
+  await button(page, '保存并启用').click();
+  await page.locator(output).filter({hasText:'new-model'}).waitFor();
+});
+
+test('invalid or changed endpoints cannot receive the stored key, explicit clearing enables local APIs', async t => {
+  const page = await setup(t, '<p>Manual example</p>', { provider:'google', api });
+  await page.locator('.trigger').click();
+  await button(page, 'API 设置').click();
+  for (const base of ['http://remote.test/v1', 'ftp://localhost/', 'https://foo:bar@example.com/v1', 'https://test.invalid/v1?token=secret', 'https://other.test/v1']) {
+    await page.getByLabel('Base URL').fill(base);
+    await button(page, '测试连接').click();
+    await page.locator('.feedback.error').waitFor();
+    await button(page, '保存并启用').click();
+    await page.locator('.feedback.error').waitFor();
+  }
+  assert.deepEqual(await sent(page), []);
+  assert.equal(await page.evaluate(() => settings.provider), 'google');
+  await page.getByLabel('Base URL').fill('http://127.0.0.1:1234/v1/chat/completions/');
+  await button(page, '清除').click();
+  await button(page, '保存并启用').click();
+  await toggle(page);
+  await count(page, 1);
+  const first = await page.evaluate(() => calls[0]);
+  assert.equal(first.url, 'http://127.0.0.1:1234/v1/chat/completions');
+  assert.equal(first.headers.Authorization, undefined);
+  assert.equal(await page.evaluate(() => settings.api.key), '');
+});
+
+test('provider change aborts stale replies and preserves single-paragraph mode', async t => {
+  const page = await setup(t, '<p>First paragraph</p><p>Second paragraph</p>', {provider:'openai', api});
+  await page.evaluate(() => window.delay = 480);
+  await page.locator('p').first().hover();
+  await page.keyboard.press('Alt+q');
+  await page.waitForFunction(() => calls.length === 1);
+  await page.evaluate(() => window.delay = 5);
+  await page.locator('.trigger').click();
+  await button(page, 'Google 翻译').click();
+  await count(page, 1);
+  await page.waitForTimeout(510);
+  assert.ok(await page.evaluate(() => calls[0].aborted));
+  assert.deepEqual(await sent(page), ['First paragraph','First paragraph']);
+  assert.equal(await page.locator(output).innerText(), 'zh-CN First paragraph');
+});
+
+test('API errors never fall back to Google or expose response bodies, retry works', async t => {
+  const page = await setup(t, '<p>Example text</p>', {provider:'openai', api});
+  await page.locator('.trigger').click();
+  await page.evaluate(() => { window.statusCode = 401; window.reply = '{"error":{"message":"private details"}}'; });
+  await toggle(page);
+  await page.locator('.failure').waitFor();
+  assert.match(await page.locator('.failure').innerText(), /API Key/);
+  assert.doesNotMatch(await page.locator('.ui').innerText(), /private details/);
+  await page.evaluate(() => window.statusCode = 200);
+  await page.locator('.failure').click();
+  await page.locator('.failure').filter({hasText:'Chat Completions'}).waitFor();
+  await page.evaluate(() => window.reply = null);
+  await page.locator('.failure').click();
+  await count(page, 1);
+  assert.ok(await page.evaluate(() => calls.every(c => c.url.startsWith('https://translate.test/'))));
+});
+
+test('site opt-in for Google does not silently enable paid translation', async t => {
+  const page = await setup(t, '<p>Sample text</p>', {provider:'openai', api, 'auto:https://reader.test':true});
+  await page.waitForTimeout(350);
+  assert.deepEqual(await sent(page), []);
+  await page.locator('.trigger').click();
+  assert.equal(await page.locator('.switch').isChecked(), false);
+  await page.locator('.switch').check();
+  await count(page, 1);
+  await page.locator('.switch').uncheck();
+  await button(page, 'Google 翻译').click();
+  assert.equal(await page.locator('.switch').isChecked(), true);
+  await button(page, 'OpenAI 兼容').click();
+  assert.equal(await page.locator('.switch').isChecked(), false);
+});
+
+test('a stale tab cannot restore a removed key when switching providers', async t => {
+  const page = await setup(t, '<p>Example text</p>', {provider:'openai', api});
+  await page.evaluate(() => settings.api = { base:'https://new.test', model:'new-model', key:'' });
+  await page.locator('.trigger').click();
+  await button(page, 'Google 翻译').click();
+  await button(page, 'OpenAI 兼容').click();
+  await toggle(page);
+  await count(page, 1);
+  assert.equal(await page.evaluate(() => settings.api.key), '');
+  const call = await page.evaluate(() => calls[0]);
+  assert.equal(call.url, 'https://new.test/v1/chat/completions');
+  assert.equal(call.headers.Authorization, undefined);
+  assert.equal(call.body.model, 'new-model');
 });
