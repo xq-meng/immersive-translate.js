@@ -48,7 +48,7 @@ async function setup(t, html, settings = {}, url = 'https://reader.test/article'
       setTimeout(() => options.onload({ responseText, status }), window.delay || 10);
       return { abort() { info.aborted = true; options.onabort(); } };
     };
-    // Allow the test runner to inspect the otherwise closed settings panel.
+    // Inspect the fallback used when the browser blocks new tabs.
     const attach = Element.prototype.attachShadow;
     Element.prototype.attachShadow = function () { return attach.call(this, { mode: 'open' }); };
   }, settings);
@@ -60,6 +60,88 @@ const output = '[data-duidu-text]';
 const toggle = page => page.keyboard.press('Alt+s');
 const count = (page, n) => page.waitForFunction(([sel, n]) => document.querySelectorAll(sel).length === n, [output, n]);
 const sent = page => page.evaluate(() => calls.flatMap(c => c.items));
+const menuToggle = page => page.evaluate(() => menus['翻译正文 / 恢复原文']());
+const menuSettings = page => page.evaluate(() => menus['打开设置']());
+async function openSettings(page) {
+  const opened = page.context().waitForEvent('page', {timeout:5000});
+  await menuSettings(page);
+  const prefs = await opened;
+  prefs.setDefaultTimeout(4500);
+  await prefs.getByRole('heading', {name:'翻译设置'}).waitFor();
+  return prefs;
+}
+
+test('two commands, no floating controls, and a reusable local settings tab', async t => {
+  const page = await setup(t, '<article><p>Test article</p></article>', {button:true, style:'tint', target:'fr'});
+  assert.match(code, /@name\s+沉浸式翻译\n/);
+  assert.match(code, /@name:en\s+Immersive Translate\n/);
+  assert.deepEqual(await page.evaluate(() => Object.keys(menus)), ['翻译正文 / 恢复原文','打开设置']);
+  const prefs = await openSettings(page);
+  assert.equal(await prefs.title(), '设置 · 沉浸式翻译');
+  assert.equal(prefs.url(), 'about:blank');
+  assert.equal(await prefs.evaluate(() => window.opener === null), true);
+  assert.equal(await prefs.locator('select').inputValue(), 'fr');
+  assert.equal(await prefs.locator('[data-style=tint]').getAttribute('aria-pressed'), 'true');
+  assert.equal(await prefs.locator('.origin').innerText(), 'reader.test');
+  await menuSettings(page);
+  assert.equal(page.context().pages().length, 2);
+  assert.equal(await page.locator('[data-duidu-ui],button,dialog').count(), 0);
+  assert.deepEqual(await sent(page), []);
+  await menuToggle(page);
+  await count(page,1);
+  await menuToggle(page);
+  await count(page,0);
+  await Promise.all([prefs.waitForEvent('close'), prefs.getByRole('button',{name:'返回网页'}).click()]);
+  const reopened = await openSettings(page);
+  // The tab closes on keydown, before Playwright could send keyup.
+  await Promise.all([reopened.waitForEvent('close'), reopened.keyboard.down('Escape')]);
+  assert.equal(page.context().pages().length,1);
+});
+
+test('settings preview fits a small screen and changes languages without translating the sample', async t => {
+  const page = await setup(t, '<article><p>Article</p></article>', {provider:'google'});
+  const prefs = await openSettings(page);
+  await prefs.setViewportSize({width:350,height:720});
+  await prefs.emulateMedia({colorScheme:'dark'});
+  await prefs.locator('select').selectOption('ja');
+  await prefs.locator('[data-style=tint]').click();
+  await prefs.getByRole('button', {name:'OpenAI 兼容'}).click();
+  assert.equal(await prefs.locator('.sample span').getAttribute('lang'), 'ja');
+  assert.equal(await prefs.locator('.switch').isDisabled(), true);
+  assert.ok(await prefs.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+  assert.deepEqual(await sent(page), []);
+});
+
+test('closing the settings tab cancels a probe and never saves a draft', async t => {
+  const page = await setup(t, '<p>Article</p>');
+  await page.evaluate(() => window.delay = 2000);
+  const prefs = await openSettings(page);
+  await button(prefs, 'OpenAI 兼容').click();
+  await enterApi(prefs);
+  await button(prefs, '测试连接').click();
+  await page.waitForFunction(() => calls.length === 1);
+  await prefs.close();
+  await page.waitForFunction(() => calls[0].aborted);
+  assert.deepEqual(await page.evaluate(() => settings), {});
+  const next = await openSettings(page);
+  assert.equal(await button(next,'Google 翻译').getAttribute('aria-pressed'), 'true');
+});
+
+test('popup blocking uses a full-page fallback and leaves the reader untouched after closing', async t => {
+  const page = await setup(t, '<article><p>Original text</p></article>');
+  await page.evaluate(() => {window.open = () => null;});
+  await menuSettings(page);
+  const dialog = page.locator('dialog');
+  await dialog.waitFor();
+  assert.equal(await dialog.evaluate(el => el.clientWidth), 1024);
+  await dialog.locator('select').selectOption('de');
+  await page.keyboard.press('Escape');
+  await page.locator('[data-duidu-ui]').waitFor({state:'detached'});
+  assert.deepEqual(await sent(page), []);
+  await menuToggle(page);
+  await page.locator(output+'[lang=de]').waitFor();
+  assert.deepEqual(await sent(page), ['Original text']);
+});
 
 test('manual start, exclusions, deduplication, safe rendering and exact restore', async t => {
   const page = await setup(t, `
@@ -146,18 +228,18 @@ test('late results cannot reappear after restore or overwrite new source text', 
 test('rate limit, manual retry, style and target changes, site opt-in', async t => {
   const page = await setup(t, '<p>Test paragraph</p>');
   await page.evaluate(() => window.statusCode = 429);
-  await page.locator('.trigger').click();
-  await page.locator('.action').click();
-  await page.locator('.failure').waitFor();
-  assert.match(await page.locator('.failure').textContent(), /请求过多/);
+  const prefs = await openSettings(page);
+  await menuToggle(page);
+  await prefs.locator('.failure').waitFor();
+  assert.match(await prefs.locator('.failure').textContent(), /请求过多/);
   await page.evaluate(() => window.statusCode = 200);
-  await page.locator('.failure').click();
+  await prefs.locator('.failure').click();
   await count(page, 1);
-  await page.locator('[data-style=tint]').click();
+  await prefs.locator('[data-style=tint]').click();
   assert.equal(await page.locator(output).evaluate(el => el.style.borderRadius), '0.35em');
-  await page.locator('select').selectOption('ja');
+  await prefs.locator('select').selectOption('ja');
   await page.locator(output + '[lang="ja"]').waitFor();
-  await page.locator('.switch').check();
+  await prefs.locator('.switch').check();
   assert.deepEqual(await page.evaluate(() => settings), { target:'ja', style:'tint', 'auto:https://reader.test':true });
 });
 
@@ -203,15 +285,15 @@ async function enterApi(page, config = api) {
 
 test('configure, probe with sample only, save, translate and switch with separate caches', async t => {
   const page = await setup(t, '<p>Run <code>example()</code> here.</p>');
-  await page.locator('.trigger').click();
-  await button(page, 'OpenAI 兼容').click();
-  await enterApi(page);
-  await button(page, '测试连接').click();
-  await page.getByText(/连接成功/).waitFor();
+  const prefs = await openSettings(page);
+  await button(prefs, 'OpenAI 兼容').click();
+  await enterApi(prefs);
+  await button(prefs, '测试连接').click();
+  await prefs.getByText(/连接成功/).waitFor();
   assert.deepEqual(await sent(page), ['Hello, world!']);
   assert.deepEqual(await page.evaluate(() => settings), {});
-  await button(page, '保存并启用').click();
-  await page.locator('.action').click();
+  await button(prefs, '保存并启用').click();
+  await menuToggle(page);
   await count(page, 1);
   assert.equal(await page.locator(output).innerText(), 'test-model Run example() here.');
   const call = await page.evaluate(() => calls[1]);
@@ -226,40 +308,39 @@ test('configure, probe with sample only, save, translate and switch with separat
   assert.match(call.body.messages[0].content, /zh-CN/);
   assert.deepEqual(call.body.messages[1], { role: 'user', content: 'Run ⟦1⟧ here.' });
   assert.ok(!JSON.stringify(call.body).includes(api.key));
-  assert.ok(!(await page.locator('.ui').innerHTML()).includes(api.key));
+  assert.ok(!(await prefs.locator('.ui').innerHTML()).includes(api.key));
   assert.deepEqual(await page.evaluate(() => settings), { provider:'openai', api });
-  await button(page, 'Google 翻译').click();
+  await button(prefs, 'Google 翻译').click();
   await count(page, 1);
   assert.equal(await page.locator(output).innerText(), 'zh-CN Run example() here.');
   assert.equal(await page.evaluate(() => calls[2].headers.Authorization), undefined);
-  await button(page, 'OpenAI 兼容').click();
+  await button(prefs, 'OpenAI 兼容').click();
   await page.locator(output).filter({hasText:'test-model'}).waitFor();
   assert.equal((await sent(page)).length, 3);
-  await page.locator('select').selectOption('ja');
+  await prefs.locator('select').selectOption('ja');
   await page.locator(output + '[lang="ja"]').waitFor();
   assert.match(await page.evaluate(() => calls[3].body.messages[0].content), /日本語/);
-  await button(page, 'API 设置').click();
-  await page.getByLabel('模型名称').fill('new-model');
-  await button(page, '保存并启用').click();
+  await prefs.getByLabel('模型名称').fill('new-model');
+  await button(prefs, '保存并启用').click();
   await page.locator(output).filter({hasText:'new-model'}).waitFor();
 });
 
 test('invalid or changed endpoints cannot receive the stored key, explicit clearing enables local APIs', async t => {
   const page = await setup(t, '<p>Manual example</p>', { provider:'google', api });
-  await page.locator('.trigger').click();
-  await button(page, 'API 设置').click();
+  const prefs = await openSettings(page);
+  await button(prefs, 'API 设置').click();
   for (const base of ['http://remote.test/v1', 'ftp://localhost/', 'https://foo:bar@example.com/v1', 'https://test.invalid/v1?token=secret', 'https://other.test/v1']) {
-    await page.getByLabel('Base URL').fill(base);
-    await button(page, '测试连接').click();
-    await page.locator('.feedback.error').waitFor();
-    await button(page, '保存并启用').click();
-    await page.locator('.feedback.error').waitFor();
+    await prefs.getByLabel('Base URL').fill(base);
+    await button(prefs, '测试连接').click();
+    await prefs.locator('.feedback.error').waitFor();
+    await button(prefs, '保存并启用').click();
+    await prefs.locator('.feedback.error').waitFor();
   }
   assert.deepEqual(await sent(page), []);
   assert.equal(await page.evaluate(() => settings.provider), 'google');
-  await page.getByLabel('Base URL').fill('http://127.0.0.1:1234/v1/chat/completions/');
-  await button(page, '清除').click();
-  await button(page, '保存并启用').click();
+  await prefs.getByLabel('Base URL').fill('http://127.0.0.1:1234/v1/chat/completions/');
+  await button(prefs, '清除').click();
+  await button(prefs, '保存并启用').click();
   await toggle(page);
   await count(page, 1);
   const first = await page.evaluate(() => calls[0]);
@@ -275,8 +356,8 @@ test('provider change aborts stale replies and preserves single-paragraph mode',
   await page.keyboard.press('Alt+q');
   await page.waitForFunction(() => calls.length === 1);
   await page.evaluate(() => window.delay = 5);
-  await page.locator('.trigger').click();
-  await button(page, 'Google 翻译').click();
+  const prefs = await openSettings(page);
+  await button(prefs, 'Google 翻译').click();
   await count(page, 1);
   await page.waitForTimeout(510);
   assert.ok(await page.evaluate(() => calls[0].aborted));
@@ -286,17 +367,17 @@ test('provider change aborts stale replies and preserves single-paragraph mode',
 
 test('API errors never fall back to Google or expose response bodies, retry works', async t => {
   const page = await setup(t, '<p>Example text</p>', {provider:'openai', api});
-  await page.locator('.trigger').click();
+  const prefs = await openSettings(page);
   await page.evaluate(() => { window.statusCode = 401; window.reply = '{"error":{"message":"private details"}}'; });
   await toggle(page);
-  await page.locator('.failure').waitFor();
-  assert.match(await page.locator('.failure').innerText(), /API Key/);
-  assert.doesNotMatch(await page.locator('.ui').innerText(), /private details/);
+  await prefs.locator('.failure').waitFor();
+  assert.match(await prefs.locator('.failure').innerText(), /API Key/);
+  assert.doesNotMatch(await prefs.locator('.ui').innerText(), /private details/);
   await page.evaluate(() => window.statusCode = 200);
-  await page.locator('.failure').click();
-  await page.locator('.failure').filter({hasText:'模型服务返回错误'}).waitFor();
+  await prefs.locator('.failure').click();
+  await prefs.locator('.failure').filter({hasText:'模型服务返回错误'}).waitFor();
   await page.evaluate(() => window.reply = null);
-  await page.locator('.failure').click();
+  await prefs.locator('.failure').click();
   await count(page, 1);
   assert.ok(await page.evaluate(() => calls.every(c => c.url.startsWith('https://translate.test/'))));
 });
@@ -305,23 +386,23 @@ test('site opt-in for Google does not silently enable paid translation', async t
   const page = await setup(t, '<p>Sample text</p>', {provider:'openai', api, 'auto:https://reader.test':true});
   await page.waitForTimeout(350);
   assert.deepEqual(await sent(page), []);
-  await page.locator('.trigger').click();
-  assert.equal(await page.locator('.switch').isChecked(), false);
-  await page.locator('.switch').check();
+  const prefs = await openSettings(page);
+  assert.equal(await prefs.locator('.switch').isChecked(), false);
+  await prefs.locator('.switch').check();
   await count(page, 1);
-  await page.locator('.switch').uncheck();
-  await button(page, 'Google 翻译').click();
-  assert.equal(await page.locator('.switch').isChecked(), true);
-  await button(page, 'OpenAI 兼容').click();
-  assert.equal(await page.locator('.switch').isChecked(), false);
+  await prefs.locator('.switch').uncheck();
+  await button(prefs, 'Google 翻译').click();
+  assert.equal(await prefs.locator('.switch').isChecked(), true);
+  await button(prefs, 'OpenAI 兼容').click();
+  assert.equal(await prefs.locator('.switch').isChecked(), false);
 });
 
 test('a stale tab cannot restore a removed key when switching providers', async t => {
   const page = await setup(t, '<p>Example text</p>', {provider:'openai', api});
   await page.evaluate(() => settings.api = { base:'https://new.test', model:'new-model', key:'' });
-  await page.locator('.trigger').click();
-  await button(page, 'Google 翻译').click();
-  await button(page, 'OpenAI 兼容').click();
+  const prefs = await openSettings(page);
+  await button(prefs, 'Google 翻译').click();
+  await button(prefs, 'OpenAI 兼容').click();
   await toggle(page);
   await count(page, 1);
   assert.equal(await page.evaluate(() => settings.api.key), '');
@@ -471,8 +552,8 @@ test('manual shortcut can explicitly include a sidebar, with normal restore and 
   await page.locator('aside p').hover();
   await page.keyboard.press('Alt+q');
   await count(page, 2);
-  await page.locator('.trigger').click();
-  await page.locator('select').selectOption('ja');
+  const prefs = await openSettings(page);
+  await prefs.locator('select').selectOption('ja');
   await page.locator('aside [lang=ja]').waitFor();
   await count(page, 2);
   await page.locator('aside p').hover();
@@ -664,12 +745,12 @@ test('a second omission stops automatic retries and manual retry keeps successfu
     };
   });
   await toggle(page);
-  await page.locator('.trigger').click();
-  await page.locator('.failure').waitFor();
+  const prefs = await openSettings(page);
+  await prefs.locator('.failure').waitFor();
   await page.waitForTimeout(420);
   assert.deepEqual((await requests(page)).map(c => c.items.length), [4,4]);
   assert.deepEqual(await page.locator(output).allTextContents(), ['Second result']);
-  await page.locator('.failure').click();
+  await prefs.locator('.failure').click();
   await count(page,4);
   const log = await requests(page);
   assert.equal(log.length,3);
@@ -733,8 +814,8 @@ test('rate limit pauses all pending batches without per-paragraph fallbacks', as
   await page.waitForTimeout(650);
   assert.equal((await requests(page)).length,1);
   await page.evaluate(()=>window.statusCode = 200);
-  await page.locator('.trigger').click();
-  await page.locator('.failure').click();
+  const prefs = await openSettings(page);
+  await prefs.locator('.failure').click();
   await count(page,32);
   assert.ok((await requests(page)).every(c => c.items.length <= 15));
 });

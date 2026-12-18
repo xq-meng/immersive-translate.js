@@ -1,7 +1,8 @@
 // ==UserScript==
-// @name         对读 · 网页双语翻译
+// @name         沉浸式翻译
+// @name:en      Immersive Translate
 // @namespace    urn:duidu:userscript
-// @version      0.4.2
+// @version      0.5.0
 // @description  只翻译网页正文，支持 Google 和 OpenAI 兼容接口。Alt+S 切换正文翻译，Alt+Q 切换当前段落。
 // @homepageURL  https://github.com/xq-meng/immersive-translate.js
 // @updateURL    https://raw.githubusercontent.com/xq-meng/immersive-translate.js/main/duidu.user.js
@@ -36,7 +37,6 @@
   let target = GM_getValue('target', 'zh-CN');
   let style = GM_getValue('style', 'line');
   let auto = GM_getValue(siteKey(), false);
-  let showButton = GM_getValue('button', true);
 
   // Read only inline content owned by the current block. Nested blocks get their own turn.
   const BLOCK = 'p,h1,h2,h3,h4,h5,h6,li,dt,dd,blockquote,figcaption,caption,td,th,summary,div,section,article,main,body';
@@ -882,347 +882,458 @@
     // Switching from an older tab must not overwrite credentials saved in a newer tab.
     if (config) GM_setValue('api', config);
     else config = GM_getValue('api', null);
-    if (next === 'openai' && !config) return editApi(true);
+    if (next === 'openai' && !config) return;
     GM_setValue('provider', next);
     if (config?.key !== api?.key) cache.clear();
     provider = next;
     api = config;
-    checkbox.checked = auto = GM_getValue(siteKey(), false);
+    auto = GM_getValue(siteKey(), false);
     restartReading();
     updateUI();
   }
 
-  // Keep page styles out of the controls. Only translation spans enter the body.
-  const host = document.createElement('div');
-  host.dataset.duiduUi = '';
-  host.translate = false;
-  host.style.cssText = 'all:initial!important;position:fixed!important;bottom:10vh!important;right:16px!important;z-index:2147483647!important';
-  const shadow = host.attachShadow({ mode: 'closed' });
-  function make(parent, tag, className, text) {
-    const el = document.createElement(tag);
-    el.className = className;
-    if (text) el.textContent = text;
-    parent.append(el);
-    return el;
+  // Build the settings document only when requested from Tampermonkey.
+  let settingsPage = null, painting = false;
+
+  function updateUI() {
+    if (!settingsPage || painting) return;
+    painting = true;
+    queueMicrotask(() => {
+      painting = false;
+      settingsPage?.paint();
+    });
   }
 
-  make(shadow, 'style', '', `
-    * {box-sizing:border-box}
-    [hidden] {display:none!important}
-    .ui {
-      --ink:#172e30; --soft:#607578; --muted:#edf3f2; --border:#dfe9e6; --bg:#fff;
-      --accent:#087b68; --brand:#086d5d; --ring:#18a58a;
-      font:14px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;
-      color:var(--ink); direction:ltr; text-align:left; letter-spacing:normal;
+  const settingsCSS = `
+    :host, :root {
+      color-scheme:light dark;
+      --bg:#f5f7f8; --paper:#fff; --ink:#18292d; --soft:#596e75; --border:#dce4e5;
+      --wash:#f1f5f5; --green:#087563; --tint:#e6f5f0; --error:#ad3b29;
     }
-    @media(prefers-color-scheme:dark) {
-      .ui {color-scheme:dark;--bg:#182424;--ink:#eff7f5;--soft:#abc2bf;--muted:#233535;--border:#324544;--accent:#5ce1be}
-    }
-    button,select {font:inherit;color:inherit;border:0;cursor:pointer;background:none;padding:0}
-    button:focus-visible,select:focus-visible,input:focus-visible {outline:2px solid var(--ring);outline-offset:3px}
-    button:hover {filter:brightness(1.09)}
-    button:active {transform:scale(.98)}
-    .trigger {
-      position:relative;display:grid;place-items:center;color:white;background:var(--brand);
-      width:44px;height:44px;border-radius:15px;border:1px solid #ffffff40;
-      box-shadow:0 3px 10px #07392f29,0 1px 3px #09252020;
-    }
-    .trigger[data-state]::after {
-      content:"";position:absolute;right:-2px;top:-2px;border:2px solid var(--bg);border-radius:50%;
-      width:10px;height:10px;background:#46d8ab
-    }
-    .trigger[data-state=busy]::after {background:#f5c466}
-    .trigger[data-state=error]::after {background:#ff7757}
-    .panel {
-      position:absolute;right:0;bottom:54px;width:min(322px,calc(100vw - 32px));
-      max-height:calc(90vh - 68px);overflow:auto;padding:17px 18px;
-      background:var(--bg);border:1px solid var(--border);border-radius:18px;
-      box-shadow:0 12px 42px #142e3026,0 2px 6px #142e3014;
-    }
-    .row {display:flex;align-items:center;justify-content:space-between;gap:8px}
-    .title {font-weight:700;font-size:18px;letter-spacing:.04em;margin-right:auto}
-    .close {font:22px/1 Arial;width:26px;height:26px;color:var(--soft);border-radius:7px}
-    .close:hover {background:var(--muted)}
-    .langs {background:var(--muted);border-radius:10px;padding:9px 12px;margin:10px 0}
-    .langs select {font-weight:600;max-width:47%}
-    .langs option {background:var(--bg)}
-    .langs span:nth-child(2) {color:var(--soft);font-size:17px;line-height:1}
-    .action,.failure {width:100%;background:var(--brand);color:#fff;padding:11px 13px;border-radius:10px;font-weight:600}
-    .key {font:12px/1.5 -apple-system,BlinkMacSystemFont,sans-serif;letter-spacing:.03em}
-    .action .key {opacity:.84}
-    .hint,.status,.failure,.notice {font-size:12px;color:var(--soft)}
-    .hint {padding:10px 1px 13px;border-bottom:1px solid var(--border)}
-    .failure {margin-top:9px;color:var(--ink);background:var(--muted);font-weight:400}
-    .modes {margin:15px 0}
-    .choices {padding:3px;border-radius:9px;background:var(--muted);display:flex}
-    .choices button {padding:4px 10px;border-radius:7px;color:var(--soft);font-size:13px}
-    .choices button[aria-pressed=true] {background:var(--bg);color:var(--accent);font-weight:600;box-shadow:0 1px 3px #09252018}
-    label,.switch {cursor:pointer}
-    .switch {appearance:none;margin:0;width:34px;height:20px;border-radius:16px;background:#9aa9aa;padding:3px}
-    .switch::after {content:"";display:block;width:14px;height:14px;border-radius:50%;background:white}
-    .switch:checked {background:var(--brand)}
-    .switch:checked::after {transform:translateX(14px)}
-    .notice {margin-top:14px;line-height:1.6;overflow-wrap:anywhere}
-    .engines {margin-top:15px;gap:12px}
-    .engines .choices {flex:1}
-    .engines .choices button {flex:1;padding:6px 2px}
-    .link,.back {color:var(--accent);font-size:13px;font-weight:600;padding:4px 0}
-    .back {font:24px/1 Arial;padding:0 5px 2px 0}
-    .editor label {display:block;margin-top:14px;font-size:13px;font-weight:600;cursor:text}
-    .field {width:100%;margin-top:5px;border:1px solid var(--border);border-radius:8px;
-      padding:9px;color:var(--ink);background:var(--muted);font:13px/1.4 ui-monospace,monospace}
-    .keyline {margin:14px 0 6px;font-size:13px;font-weight:600}
-    .keyState {font-size:12px;font-weight:400;color:var(--soft);margin-right:auto}
-    .buttons {margin-top:12px}
-    .buttons button {padding:10px;border-radius:9px;background:var(--muted);font-weight:600;flex:1}
-    .buttons .save {background:var(--brand);color:white;flex:1.35}
-    .buttons button:disabled {opacity:.6;cursor:wait}
-    .feedback {font-size:13px;color:var(--accent);margin-top:10px;overflow-wrap:anywhere}
-    .feedback.error {color:#c05435}
-    .feedback:empty {display:none}
-    @media(prefers-color-scheme:dark) { .feedback.error {color:#ffad8e} }
-  `);
-  const ui = make(shadow, 'div', 'ui');
-  ui.lang = 'zh-CN';
-  const trigger = make(ui, 'button', 'trigger');
-  trigger.setAttribute('aria-label', '对读 · 网页双语翻译');
-  const icon = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
-  icon.setAttribute('width', '26');
-  icon.setAttribute('height', '26');
-  icon.setAttribute('viewBox', '0 0 24 24');
-  const path = document.createElementNS(icon.namespaceURI, 'path');
-  path.setAttribute('d', 'M8 2.5v3M2 5.5h12M12 6c-1.2 5-4.9 9-9.3 10.8M4.7 9c1 2.6 3.2 4.9 5.4 6M12 21l4.8-12 4.8 12m-7.8-4.2h6');
-  path.setAttribute('fill', 'none');
-  path.setAttribute('stroke', 'currentColor');
-  path.setAttribute('stroke-width', '1.8');
-  path.setAttribute('stroke-linecap', 'round');
-  path.setAttribute('stroke-linejoin', 'round');
-  icon.append(path);
-  trigger.append(icon);
-  const panel = make(ui, 'section', 'panel');
-  panel.setAttribute('aria-label', '对读设置');
-  const header = make(panel, 'div', 'row');
-  const back = make(header, 'button', 'back', '‹');
-  back.setAttribute('aria-label', '返回');
-  const title = make(header, 'span', 'title', '对读');
-  const status = make(header, 'span', 'status');
-  status.setAttribute('role', 'status');
-  const close = make(header, 'button', 'close', '×');
-  close.setAttribute('aria-label', '关闭面板');
-  const main = make(panel, 'div', 'main');
-  const engines = make(main, 'div', 'row engines');
-  const tabs = make(engines, 'div', 'choices');
-  const google = make(tabs, 'button', '', 'Google 翻译');
-  const openai = make(tabs, 'button', '', 'OpenAI 兼容');
-  const settings = make(engines, 'button', 'link', '设置');
-  settings.setAttribute('aria-label', 'API 设置');
-  const langs = make(main, 'div', 'row langs');
-  make(langs, 'span', '', '自动检测');
-  make(langs, 'span', '', '→');
-  const select = make(langs, 'select', '');
-  select.setAttribute('aria-label', '目标语言');
-  for (const [key, name] of Object.entries(languages)) make(select, 'option', '', name).value = key;
-  select.value = target;
-  const modifier = /Mac/.test(navigator.platform) ? '⌥' : 'Alt +';
-  const action = make(main, 'button', 'row action');
-  const actionText = make(action, 'span', '');
-  make(action, 'span', 'key', modifier + ' S');
-  const failure = make(main, 'button', 'failure');
-  const hint = make(main, 'div', 'row hint');
-  make(hint, 'span', '', '切换鼠标所在段落');
-  make(hint, 'span', 'key', modifier + ' Q');
-  const modes = make(main, 'div', 'row modes');
-  make(modes, 'span', '', '译文样式');
-  const choices = make(modes, 'div', 'choices');
-  for (const [key, name] of Object.entries(styles)) {
-    const btn = make(choices, 'button', '', name);
-    btn.dataset.style = key;
-    btn.onclick = () => {
-      style = key;
-      GM_setValue('style', style);
-      if (session) for (const r of session.records.values()) r.nodes.forEach(styleText);
-      updateUI();
-    };
-  }
-  const site = make(main, 'label', 'row');
-  site.title = location.origin;
-  make(site, 'span', '', '本站自动使用当前服务');
-  const checkbox = make(site, 'input', 'switch');
-  checkbox.type = 'checkbox';
-  checkbox.checked = auto;
-  const notice = make(main, 'div', 'notice');
-  const editor = make(panel, 'div', 'editor');
-  function field(name, placeholder) {
-    const label = make(editor, 'label', '', name);
-    const input = make(label, 'input', 'field');
-    input.placeholder = placeholder;
-    input.spellcheck = false;
-    input.autocomplete = 'off';
-    input.autocapitalize = 'none';
-    return input;
-  }
-  const base = field('Base URL', 'https://api.openai.com/v1');
-  base.type = 'url';
-  const model = field('模型名称', '填写服务商提供的模型 ID');
-  const keyline = make(editor, 'div', 'row keyline');
-  make(keyline, 'span', '', 'API Key');
-  const keyState = make(keyline, 'span', 'keyState');
-  const enterKey = make(keyline, 'button', 'link');
-  const clearKey = make(keyline, 'button', 'link', '清除');
-  make(editor, 'div', 'notice', '密钥保存在油猴脚本存储中。仅向信任的接口发送文本和密钥。测试会发送一句示例，可能产生费用。');
-  const feedback = make(editor, 'div', 'feedback');
-  feedback.setAttribute('role', 'status');
-  const buttons = make(editor, 'div', 'row buttons');
-  const test = make(buttons, 'button', 'test', '测试连接');
-  const save = make(buttons, 'button', 'save', '保存并启用');
-  let draftKey = '', keyEndpoint = '', probe;
-
-  function report(message = '', error = false) {
-    feedback.classList.toggle('error', error);
-    feedback.textContent = message;
-  }
-
-  function cancelTest() {
-    probe?.abort();
-    probe = null;
-    test.disabled = false;
-    test.textContent = '测试连接';
-    report();
-  }
-
-  function setKey(value, url = '', saved = false) {
-    cancelTest();
-    draftKey = value;
-    keyEndpoint = url;
-    keyState.textContent = value ? (saved ? '已设置' : '待保存') : '未设置';
-    enterKey.textContent = value ? '更换' : '填入';
-    clearKey.hidden = !value;
-  }
-
-  function editApi(open) {
-    main.hidden = open;
-    back.hidden = editor.hidden = !open;
-    title.textContent = open ? 'OpenAI 兼容设置' : '对读';
-    status.hidden = open;
-    panel.scrollTop = 0;
-    const saved = open ? GM_getValue('api', null) : null;
-    base.value = open ? saved?.base || 'https://api.openai.com/v1' : '';
-    model.value = saved?.model || '';
-    setKey(saved?.key || '', saved ? endpoint(saved.base) : '', true);
-  }
-
-  function draft() {
-    const url = endpoint(base.value.trim());
-    if (draftKey && url !== keyEndpoint) throw new Error('接口已改变，请重新填入或清除密钥');
-    if (!model.value.trim()) throw new Error('请填写模型名称');
-    return { base: base.value.trim(), model: model.value.trim(), key: draftKey };
-  }
-
-  base.oninput = model.oninput = cancelTest;
-  clearKey.onclick = () => setKey('');
-  enterKey.onclick = () => {
-    try {
-      const url = endpoint(base.value.trim());
-      // A browser dialog keeps pasted key material out of the host page's DOM and input events.
-      const value = window.prompt('请确认接收密钥的地址：\n' + url + '\n\n粘贴 API Key（输入时可见）。无需填写 Bearer 前缀。');
-      if (value === null) return;
-      const key = value.trim().replace(/^Bearer\s+/i, '');
-      if (!/^[!-~]+$/.test(key)) return report('请填写有效的 API Key', true);
-      setKey(key, url);
-    } catch (error) { report(error.message, true); }
-  };
-  test.onclick = async () => {
-    const controller = new AbortController();
-    try {
-      const config = draft();
-      probe = controller;
-      report();
-      test.disabled = true;
-      test.textContent = '测试中…';
-      await request('Hello, world!', target, controller.signal, config, {probe:true});
-      if (!controller.signal.aborted) report('连接成功，已收到模型回复');
-    } catch (error) {
-      if (!controller.signal.aborted) report(error.message, true);
-    } finally {
-      if (probe === controller) {
-        probe = null;
-        test.disabled = false;
-        test.textContent = '测试连接';
+    @media (prefers-color-scheme: dark) {
+      :host, :root {
+        --bg:#101719; --paper:#182225; --ink:#f0f6f6; --soft:#a6babf; --border:#304247;
+        --wash:#223134; --green:#76dbc3; --tint:#1a3c35; --error:#ffa392;
       }
     }
-  };
-  save.onclick = () => {
-    try {
-      switchProvider('openai', draft());
-      editApi(false);
-    } catch (error) { report(error.message, true); }
-  };
-  google.onclick = () => switchProvider('google');
-  openai.onclick = () => switchProvider('openai');
-  back.onclick = () => editApi(false);
-  settings.onclick = () => editApi(true);
-
-  function openPanel(open) {
-    if (!open) editApi(false);
-    panel.hidden = !open;
-    host.hidden = !showButton && !open;
-    host.style.setProperty('display', host.hidden ? 'none' : 'block', 'important');
-    trigger.setAttribute('aria-expanded', String(open));
-  }
-
-  let frame;
-  function updateUI() {
-    if (!frame) frame = requestAnimationFrame(paintUI);
-  }
-
-  function paintUI() {
-    frame = null;
-    let done = 0, queued = 0, errors = 0, lastError;
-    if (session) for (const r of session.records.values()) {
-      if (r.state === 'error') { errors++; lastError = r.error; }
-      if (r.state === 'queued') queued++;
-      if (r.state === 'done') done += r.nodes.length;
+    * {box-sizing:border-box}
+    [hidden], .feedback:empty {display:none!important}
+    body, dialog {margin:0; padding:0; background:var(--bg); color:var(--ink)}
+    dialog {border:0; width:100vw; height:100dvh; max-width:none; max-height:none; overflow:auto; overscroll-behavior:contain}
+    .ui {font:15px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;
+      text-align:left; direction:ltr; color:var(--ink); letter-spacing:normal; min-height:100dvh}
+    h1,h2,p {margin:0}
+    .wrap {width:min(980px, calc(100% - 64px));margin:auto}
+    header {background:var(--paper); border-bottom:1px solid var(--border)}
+    header .wrap, .row, .brand, .buttons, .keys {display:flex; align-items:center; gap:12px}
+    header .wrap, .row {justify-content:space-between}
+    header .wrap {min-height:72px}
+    .brand {font-size:18px; font-weight:680; gap:10px}
+    .mark {display:grid; place-items:center; width:36px; height:36px; border-radius:11px; background:#087563; color:white}
+    .brand small {font:500 14px/1.2 system-ui; color:var(--soft); padding-left:3px}
+    h1 {font-size:27px;line-height:1.3;font-weight:700}
+    .heading {margin:30px 0 20px}
+    .edit {margin-left:auto}
+    .columns {display:grid;grid-template-columns:minmax(0,1.9fr) minmax(300px,1fr); gap:22px; padding-bottom:42px}
+    .stack {display:grid; gap:20px; align-content:start; min-width:0}
+    section {padding:24px 26px; border-radius:16px; background:var(--paper); border:1px solid var(--border);
+      box-shadow:0 2px 5px #18292d04; min-width:0}
+    h2 {display:flex;align-items:center;gap:10px; font-size:17px; line-height:1.4; font-weight:650; margin-bottom:20px}
+    h2 svg {color:var(--green)}
+    button,input,select {font:inherit; color:inherit; margin:0; min-width:0}
+    select,button,.switch {cursor:pointer}
+    button {border:0;background:none;padding:0;font-weight:550;font-size:14px;border-radius:9px}
+    button:disabled,input:disabled {opacity:.55;cursor:default}
+    button:hover:not(:disabled) {filter:brightness(1.1)}
+    :focus-visible {outline:3px solid #19ad9380; outline-offset:3px}
+    .close {display:flex; align-items:center; gap:7px; padding:8px 12px; color:var(--soft)}
+    .close:hover {background:var(--wash); color:var(--ink)}
+    .choices {display:flex;background:var(--wash);border-radius:11px; padding:4px; gap:4px}
+    .choices button {flex:1;padding:8px 12px;min-height:36px; color:var(--soft);white-space:nowrap}
+    .choices button:hover {color:var(--green)}
+    .choices button[aria-pressed=true] {color:var(--green);background:var(--paper);font-weight:650;box-shadow:0 1px 4px #142e3021}
+    .engines button {font-size:15px}
+    .notice,.feedback,.status,.keyState {font-size:13px;color:var(--soft);overflow-wrap:anywhere}
+    .notice,.feedback {margin-top:14px}
+    .feedback,.link {color:var(--green)}
+    .error,.failure {color:var(--error)}
+    .failure {margin-top:9px;text-align:left;line-height:1.6}
+    .editor label {display:block;font-weight:550;font-size:14px;margin:16px 0 0}
+    .field,select {background:var(--paper);border:1px solid var(--border);border-radius:9px;padding:9px 12px}
+    .field {display:block;margin-top:6px;width:100%;font:14px/1.6 ui-monospace,monospace}
+    .field::placeholder {color:var(--soft)}
+    .keyline {margin-top:17px;flex-wrap:wrap;font-size:14px;font-weight:550}
+    .keyState {margin-right:auto;font-weight:400;background:var(--wash);border-radius:6px;padding:2px 8px}
+    .buttons {margin-top:18px;justify-content:flex-end;flex-wrap:wrap}
+    .buttons button {padding:9px 18px;background:var(--wash)}
+    .buttons .save {background:#087563;color:#fff}
+    .row + .row {margin-top:16px}
+    select {min-width:164px;font-size:14px}
+    .sample {padding:16px 18px; border-radius:10px; margin-top:20px; border:1px solid var(--border); overflow-wrap:anywhere}
+    .sample p {color:var(--soft);font-size:15px}
+    .sample span {margin-top:10px}
+    .origin {font-weight:550;overflow-wrap:anywhere;margin-bottom:16px}
+    .switch {appearance:none;width:38px;min-width:38px;height:22px;border-radius:16px;background:#8c9ea3;padding:3px}
+    .switch::after {content:"";display:block;width:16px;height:16px;border-radius:50%;background:white}
+    .switch:checked {background:#087563}
+    .switch:checked::after {transform:translateX(16px)}
+    .status {margin-top:18px;border-top:1px solid var(--border);padding-top:15px}
+    .keys {gap:4px}
+    kbd {font:500 12px/1.25 system-ui;min-width:25px;text-align:center;padding:4px 6px;
+      background:var(--wash);border:1px solid var(--border);border-bottom-width:2px;border-radius:6px;color:var(--soft)}
+    @media(max-width:800px) {
+      .columns {grid-template-columns:1fr; gap:16px}
+      .stack {gap:16px}
+      .wrap {width:min(580px, calc(100% - 32px))}
+      .heading {margin:24px 0 16px}
+      header .wrap {min-height:62px}
+      section {padding:20px}
     }
-    const summary = !session ? '双语阅读' : queued ? '翻译中 · 已译 ' + done + ' 段' :
-      errors ? errors + ' 段失败' : done ? '已译 ' + done + ' 段' :
-        session.full && !session.regions.length ? '未识别到正文' : '暂无可译内容';
-    status.textContent = summary;
-    trigger.title = '对读 · ' + summary + ' (' + modifier + ' S)';
-    if (session) trigger.dataset.state = errors ? 'error' : queued ? 'busy' : 'active';
-    else delete trigger.dataset.state;
-    failure.hidden = !errors;
-    failure.textContent = errors ? (paused || lastError) + ' · 点此重试' : '';
-    actionText.textContent = session ? '恢复原文' : '翻译正文';
-    google.setAttribute('aria-pressed', String(!activeApi()));
-    openai.setAttribute('aria-pressed', String(!!activeApi()));
-    notice.textContent = activeApi()
-      ? '待译文字将发送至 ' + new URL(api.base).host + '，模型为 ' + api.model + '，可能产生费用。'
-      : '开启后，待译文字将发送至 Google 翻译。请避免翻译含敏感信息的页面。';
-    for (const btn of choices.children) btn.setAttribute('aria-pressed', String(btn.dataset.style === style));
+    @media(max-width:520px) {
+      .brand small {display:none}
+      .close {padding:6px 2px}
+      .choices button {padding:6px 9px}
+      .engines button {font-size:14px}
+      h1 {font-size:23px}
+      .modes {flex-wrap:wrap}
+      select {min-width:130px}
+      .buttons {gap:8px}
+      .buttons button {padding:9px 12px}
+    }
+  `;
+
+  function openSettings() {
+    if (settingsPage) {
+      if (settingsPage.focus()) return;
+      settingsPage.close();
+    }
+    // Keep all settings local. No credentials or site URL in the address bar.
+    let tab;
+    try { tab = window.open('about:blank', '_blank'); } catch { /* Use the in-page document below. */ }
+    if (tab) tab.opener = null;
+    const win = tab || window;
+    const doc = win.document;
+    let host, modal, root;
+    if (tab) {
+      doc.title = '设置 · 沉浸式翻译';
+      doc.documentElement.lang = 'zh-CN';
+      const viewport = doc.createElement('meta');
+      viewport.name = 'viewport';
+      viewport.content = 'width=device-width, initial-scale=1';
+      doc.head.append(viewport);
+      root = doc;
+    } else {
+      // Browsers may block a new tab opened from an extension menu.
+      host = doc.createElement('div');
+      host.dataset.duiduUi = '';
+      host.translate = false;
+      root = host.attachShadow({mode:'closed'});
+      modal = doc.createElement('dialog');
+      modal.setAttribute('aria-label', '沉浸式翻译设置');
+      root.append(modal);
+      doc.documentElement.append(host);
+    }
+    if ('adoptedStyleSheets' in root && win.CSSStyleSheet?.prototype.replaceSync) {
+      const sheet = new win.CSSStyleSheet();
+      sheet.replaceSync(settingsCSS);
+      root.adoptedStyleSheets = [sheet];
+    } else {
+      make(tab ? doc.head : root, 'style', '', settingsCSS);
+    }
+
+    function make(parent, tag, className = '', text = '') {
+      const el = doc.createElement(tag);
+      el.className = className;
+      if (text) el.textContent = text;
+      parent.append(el);
+      return el;
+    }
+    function icon(parent, path, size = 20) {
+      const svg = doc.createElementNS('http://www.w3.org/2000/svg', 'svg');
+      for (const [key, value] of Object.entries({viewBox:'0 0 24 24', width:size, height:size, fill:'none',
+        stroke:'currentColor', 'stroke-width':1.8, 'stroke-linecap':'round', 'stroke-linejoin':'round', 'aria-hidden':'true'}))
+        svg.setAttribute(key, value);
+      const line = doc.createElementNS(svg.namespaceURI, 'path');
+      line.setAttribute('d', path);
+      svg.append(line);
+      parent.append(svg);
+    }
+    function card(parent, name, path) {
+      const section = make(parent, 'section');
+      const heading = make(section, 'h2');
+      icon(heading, path);
+      heading.append(name);
+      return section;
+    }
+
+    const ui = make(modal || doc.body, 'div', 'ui');
+    ui.lang = 'zh-CN';
+    ui.translate = false;
+    const banner = make(make(ui, 'header'), 'div', 'wrap');
+    const brand = make(banner, 'div', 'brand');
+    icon(make(brand, 'span', 'mark'), 'M8 2.5v3M2 5.5h12M12 6c-1.2 5-4.9 9-9.3 10.8M4.7 9c1 2.6 3.2 4.9 5.4 6M12 21l4.8-12 4.8 12m-7.8-4.2h6', 24);
+    brand.append('沉浸式翻译');
+    make(brand, 'small', '', 'Immersive Translate');
+    const close = make(banner, 'button', 'close');
+    icon(close, 'M20 12H4m7-7-7 7 7 7', 17);
+    close.append('返回网页');
+    const content = make(ui, 'main', 'wrap');
+    const heading = make(content, 'div', 'row heading');
+    make(heading, 'h1', '', '翻译设置');
+    const columns = make(content, 'div', 'columns');
+    const left = make(columns, 'div', 'stack');
+    const right = make(columns, 'div', 'stack');
+    const service = card(left, '翻译服务', 'M3 6h12m4 0h2M3 18h2m4 0h12M15 4v4m-6 8v4M3 12h6m4 0h8M13 10v4');
+    const edit = make(service.querySelector('h2'), 'button', 'link edit', 'API 设置');
+    edit.onclick = () => showService(true);
+    const tabs = make(service, 'div', 'choices engines');
+    const google = make(tabs, 'button', '', 'Google 翻译');
+    const openai = make(tabs, 'button', '', 'OpenAI 兼容');
+    const notice = make(service, 'div', 'notice');
+    const editor = make(service, 'div', 'editor');
+
+    function field(name, placeholder) {
+      const label = make(editor, 'label', '', name);
+      const input = make(label, 'input', 'field');
+      input.placeholder = placeholder;
+      input.spellcheck = false;
+      input.autocomplete = 'off';
+      input.autocapitalize = 'none';
+      return input;
+    }
+    const base = field('Base URL', 'https://api.openai.com/v1');
+    base.type = 'url';
+    const model = field('模型名称', '填写服务商提供的模型 ID');
+    const keyline = make(editor, 'div', 'row keyline');
+    make(keyline, 'span', '', 'API Key');
+    const keyState = make(keyline, 'span', 'keyState');
+    const enterKey = make(keyline, 'button', 'link');
+    const clearKey = make(keyline, 'button', 'link', '清除');
+    make(editor, 'p', 'notice', '密钥保存在油猴中。测试连接会向该接口发送一句示例，可能产生费用。');
+    const buttons = make(editor, 'div', 'buttons');
+    const test = make(buttons, 'button', 'test', '测试连接');
+    const save = make(buttons, 'button', 'save', '保存并启用');
+    const feedback = make(editor, 'div', 'feedback');
+    feedback.setAttribute('role', 'status');
+
+    const reading = card(left, '阅读偏好', 'M12 6C9 3 5 3 2 4v15c3-1 7-1 10 2 3-3 7-3 10-2V4c-3-1-7-1-10 2v15');
+    const langs = make(reading, 'label', 'row');
+    make(langs, 'span', '', '目标语言');
+    const select = make(langs, 'select');
+    select.setAttribute('aria-label', '目标语言');
+    for (const [key, name] of Object.entries(languages)) make(select, 'option', '', name).value = key;
+    select.value = target;
+    const modes = make(reading, 'div', 'row modes');
+    make(modes, 'span', '', '译文样式');
+    const choices = make(modes, 'div', 'choices');
+    const sample = make(reading, 'div', 'sample');
+    const original = make(sample, 'p');
+    const preview = make(sample, 'span');
+    const examples = {
+      'zh-CN':'阅读让我们看见更广阔的世界。', 'zh-TW':'閱讀讓我們看見更廣闊的世界。',
+      en:'Reading opens up a wider world.', ja:'読書は私たちの世界を広げてくれます。',
+      ko:'독서는 더 넓은 세상을 보여 줍니다.', fr:'La lecture nous ouvre à un monde plus vaste.',
+      de:'Lesen erweitert unseren Horizont.', es:'La lectura nos abre un mundo más amplio.',
+    };
+
+    const site = card(right, '当前网站', 'M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0M3 12h18M12 3c-5 5-5 13 0 18 5-5 5-13 0-18');
+    make(site, 'div', 'origin', location.host);
+    const toggle = make(site, 'label', 'row');
+    make(toggle, 'span', '', '自动翻译正文');
+    const checkbox = make(toggle, 'input', 'switch');
+    checkbox.type = 'checkbox';
+    checkbox.checked = auto;
+    const autoHint = make(site, 'p', 'notice');
+    const status = make(site, 'div', 'status');
+    status.setAttribute('role', 'status');
+    const failure = make(site, 'button', 'failure');
+    failure.onclick = () => session?.retry();
+    const keys = card(right, '快捷键', 'M4 5h16q2 0 2 2v10q0 2-2 2H4q-2 0-2-2V7q0-2 2-2M6 9h.2m3.8 0h.2m3.8 0h.2m3.8 0h.2M6 12h.2m3.8 0h.2m3.8 0h.2m3.8 0h.2M8 15h8');
+    for (const [label, key] of [['翻译正文 / 恢复原文','S'], ['切换指针所在段落','Q']]) {
+      const row = make(keys, 'div', 'row');
+      make(row, 'span', '', label);
+      const combo = make(row, 'div', 'keys');
+      make(combo, 'kbd', '', /Mac/.test(navigator.platform) ? 'Option' : 'Alt');
+      make(combo, 'kbd', '', key);
+    }
+
+    function preferences() {
+      for (const btn of choices.children) btn.setAttribute('aria-pressed', String(btn.dataset.style === style));
+      original.textContent = examples[target === 'en' ? 'zh-CN' : 'en'];
+      preview.textContent = examples[target];
+      preview.lang = target;
+      styleText(preview);
+    }
+    for (const [key, name] of Object.entries(styles)) {
+      const btn = make(choices, 'button', '', name);
+      btn.dataset.style = key;
+      btn.onclick = () => {
+        style = key;
+        GM_setValue('style', style);
+        if (session) for (const r of session.records.values()) r.nodes.forEach(styleText);
+        preferences();
+      };
+    }
+    select.onchange = () => {
+      target = select.value;
+      GM_setValue('target', target);
+      preferences();
+      restartReading();
+    };
+    checkbox.onchange = () => {
+      auto = checkbox.checked;
+      GM_setValue(siteKey(), auto);
+      if (auto && !session?.full) setPage(true);
+    };
+
+    let draftKey = '', keyEndpoint = '', probe, savedApi;
+
+    function report(message = '', error = false) {
+      feedback.classList.toggle('error', error);
+      feedback.textContent = message;
+    }
+
+    function cancelTest() {
+      probe?.abort();
+      probe = null;
+      test.disabled = false;
+      test.textContent = '测试连接';
+      report();
+    }
+
+    function setKey(value, url = '', saved = false) {
+      cancelTest();
+      draftKey = value;
+      keyEndpoint = url;
+      keyState.textContent = value ? (saved ? '已设置' : '待保存') : '未设置';
+      enterKey.textContent = value ? '更换' : '填入';
+      clearKey.hidden = !value;
+    }
+
+    function showService(showApi) {
+      editor.hidden = !showApi;
+      edit.hidden = showApi || !GM_getValue('api', null);
+      google.setAttribute('aria-pressed', String(!showApi));
+      openai.setAttribute('aria-pressed', String(showApi));
+      savedApi = showApi ? GM_getValue('api', null) : null;
+      base.value = savedApi?.base || 'https://api.openai.com/v1';
+      model.value = savedApi?.model || '';
+      setKey(savedApi?.key || '', savedApi ? endpoint(savedApi.base) : '', true);
+      notice.textContent = !showApi ? '无需密钥。待译文字会发送至 Google 翻译。' :
+        activeApi() ? '正在使用 ' + api.model + ' · ' + new URL(api.base).host : '填写下方配置，保存后启用。';
+      checkbox.checked = auto = GM_getValue(siteKey(), false);
+      checkbox.disabled = showApi && !activeApi();
+      autoHint.textContent = checkbox.disabled ? '请先保存并启用翻译服务。' :
+        '开启后，访问本站时会自动将正文发送至 ' + (activeApi() ? new URL(api.base).host : 'Google 翻译') + '。';
+    }
+
+    function draft() {
+      const url = endpoint(base.value.trim());
+      if (draftKey && url !== keyEndpoint) throw new Error('接口已改变，请重新填入或清除密钥');
+      if (!model.value.trim()) throw new Error('请填写模型名称');
+      const current = GM_getValue('api', null);
+      if (current?.key !== savedApi?.key || current?.base !== savedApi?.base || current?.model !== savedApi?.model)
+        throw new Error('配置已在其他页面更新，请重新打开设置');
+      return { base: base.value.trim(), model: model.value.trim(), key: draftKey };
+    }
+
+    base.oninput = model.oninput = cancelTest;
+    clearKey.onclick = () => setKey('');
+    enterKey.onclick = () => {
+      try {
+        const url = endpoint(base.value.trim());
+        const value = win.prompt('请确认接收密钥的地址：\n' + url + '\n\n粘贴 API Key（输入时可见）。无需填写 Bearer 前缀。');
+        if (value === null) return;
+        const key = value.trim().replace(/^Bearer\s+/i, '');
+        if (!/^[!-~]+$/.test(key)) return report('请填写有效的 API Key', true);
+        setKey(key, url);
+      } catch (error) { report(error.message, true); }
+    };
+    test.onclick = async () => {
+      const controller = new AbortController();
+      try {
+        const config = draft();
+        probe = controller;
+        report();
+        test.disabled = true;
+        test.textContent = '测试中…';
+        await request('Hello, world!', target, controller.signal, config, {probe:true});
+        if (!controller.signal.aborted) report('连接成功，已收到模型回复');
+      } catch (error) {
+        if (!controller.signal.aborted) report(error.message, true);
+      } finally {
+        if (probe === controller) {
+          probe = null;
+          test.disabled = false;
+          test.textContent = '测试连接';
+        }
+      }
+    };
+    save.onclick = () => {
+      try {
+        switchProvider('openai', draft());
+        showService(true);
+        report('已保存并启用 OpenAI 兼容服务');
+      } catch (error) { report(error.message, true); }
+    };
+    google.onclick = () => { switchProvider('google'); showService(false); };
+    openai.onclick = () => {
+      if (!editor.hidden) return;
+      if (GM_getValue('api', null)) switchProvider('openai');
+      showService(true);
+    };
+
+    function paint() {
+      let done = 0, queued = 0, errors = 0, lastError;
+      if (session) for (const r of session.records.values()) {
+        if (r.state === 'error') { errors++; lastError = r.error; }
+        if (r.state === 'queued') queued++;
+        if (r.state === 'done') done += r.nodes.length;
+      }
+      status.textContent = !session ? '当前页面未开启翻译' : queued ? '翻译中 · 已译 ' + done + ' 段' :
+        errors ? errors + ' 段失败' : done ? '已译 ' + done + ' 段' :
+          session.full && !session.regions.length ? '未识别到正文' : '暂无可译内容';
+      failure.hidden = !errors;
+      failure.textContent = errors ? (paused || lastError) + ' · 点此重试' : '';
+    }
+
+    function dispose() {
+      if (settingsPage?.close !== leave) return;
+      settingsPage = null;
+      window.removeEventListener('pagehide', leave);
+      cancelTest();
+      host?.remove();
+      draftKey = '';
+    }
+    function leave() {
+      dispose();
+      if (tab && !tab.closed) tab.close();
+    }
+    function focus() {
+      if (tab?.closed || !ui.isConnected) return false;
+      win.focus();
+      return true;
+    }
+    settingsPage = {paint, focus, close:leave};
+    close.onclick = leave;
+    if (tab) {
+      tab.addEventListener('pagehide', dispose, {once:true});
+      doc.addEventListener('keydown', event => {
+        if (event.key === 'Escape') leave();
+      });
+    } else {
+      modal.oncancel = leave;
+      modal.showModal();
+    }
+    window.addEventListener('pagehide', leave, {once:true});
+    preferences();
+    showService(!!activeApi());
+    paint();
   }
 
   const togglePage = () => setPage(!session);
-  trigger.onclick = () => openPanel(panel.hidden);
-  close.onclick = () => openPanel(false);
-  action.onclick = togglePage;
-  failure.onclick = () => session?.retry();
-  checkbox.onchange = () => {
-    auto = checkbox.checked;
-    GM_setValue(siteKey(), auto);
-    if (auto && !session?.full) setPage(true);
-  };
-  select.onchange = () => {
-    target = select.value;
-    GM_setValue('target', target);
-    restartReading();
-  };
-  document.addEventListener('pointerdown', e => {
-    if (!panel.hidden && !e.composedPath().includes(host)) openPanel(false);
-  }, true);
   document.addEventListener('keydown', e => {
-    if (!e.isTrusted || e.isComposing || e.repeat || e.defaultPrevented) return;
-    if (e.key === 'Escape' && !panel.hidden) { openPanel(false); return; }
-    if (!editor.hidden) return;
+    if (!e.isTrusted || e.isComposing || e.repeat || e.defaultPrevented || e.target.closest?.('[data-duidu-ui]')) return;
     if (!e.altKey || e.ctrlKey || e.metaKey || e.shiftKey || !['KeyS', 'KeyQ'].includes(e.code)) return;
     if (e.target.isContentEditable || e.target.closest?.('input,textarea,select,[role="textbox"]')) return;
     e.preventDefault();
@@ -1235,13 +1346,6 @@
   }, true);
 
   GM_registerMenuCommand('翻译正文 / 恢复原文', togglePage);
-  GM_registerMenuCommand('打开对读设置', () => openPanel(true));
-  GM_registerMenuCommand('隐藏 / 显示悬浮按钮', () => {
-    showButton = !showButton;
-    GM_setValue('button', showButton);
-    openPanel(false);
-  });
-  document.documentElement.append(host);
-  openPanel(false);
+  GM_registerMenuCommand('打开设置', openSettings);
   setPage(auto);
 })();
