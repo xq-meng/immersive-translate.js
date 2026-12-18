@@ -26,9 +26,12 @@ async function setup(t, html, settings = {}, url = 'https://reader.test/article'
   await page.goto(url);
   await page.evaluate(settings => {
     window.calls = [];
-    window.menus = {};
+    window.menus = new Map();
     window.settings = settings;
-    window.GM_registerMenuCommand = (name, fn) => menus[name] = fn;
+    window.GM_registerMenuCommand = (name, fn, {id = menus.size} = {}) => {
+      menus.set(id, {name, fn});
+      return id;
+    };
     window.GM_getValue = (key, fallback) => settings[key] ?? fallback;
     window.GM_setValue = (key, value) => settings[key] = value;
     window.GM_xmlhttpRequest = options => {
@@ -60,8 +63,9 @@ const output = '[data-duidu-text]';
 const toggle = page => page.keyboard.press('Alt+s');
 const count = (page, n) => page.waitForFunction(([sel, n]) => document.querySelectorAll(sel).length === n, [output, n]);
 const sent = page => page.evaluate(() => calls.flatMap(c => c.items));
-const menuToggle = page => page.evaluate(() => menus['翻译正文 / 恢复原文']());
-const menuSettings = page => page.evaluate(() => menus['打开设置']());
+const menuLabels = page => page.evaluate(() => [...menus.values()].map(item => item.name));
+const menuToggle = page => page.evaluate(() => menus.get(0).fn());
+const menuSettings = page => page.evaluate(() => menus.get(1).fn());
 async function openSettings(page) {
   const opened = page.context().waitForEvent('page', {timeout:5000});
   await menuSettings(page);
@@ -75,7 +79,7 @@ test('two commands, no floating controls, and a reusable local settings tab', as
   const page = await setup(t, '<article><p>Test article</p></article>', {button:true, style:'tint', target:'fr'});
   assert.match(code, /@name\s+沉浸式翻译\n/);
   assert.match(code, /@name:en\s+Immersive Translate\n/);
-  assert.deepEqual(await page.evaluate(() => Object.keys(menus)), ['翻译正文 / 恢复原文','打开设置']);
+  assert.deepEqual(await menuLabels(page), ['翻译正文','打开设置']);
   const prefs = await openSettings(page);
   assert.equal(await prefs.title(), '设置 · 沉浸式翻译');
   assert.equal(prefs.url(), 'about:blank');
@@ -89,13 +93,44 @@ test('two commands, no floating controls, and a reusable local settings tab', as
   assert.deepEqual(await sent(page), []);
   await menuToggle(page);
   await count(page,1);
+  assert.deepEqual(await menuLabels(page), ['恢复原文','打开设置']);
   await menuToggle(page);
   await count(page,0);
+  assert.deepEqual(await menuLabels(page), ['翻译正文','打开设置']);
   await Promise.all([prefs.waitForEvent('close'), prefs.getByRole('button',{name:'返回网页'}).click()]);
   const reopened = await openSettings(page);
   // The tab closes on keydown, before Playwright could send keyup.
   await Promise.all([reopened.waitForEvent('close'), reopened.keyboard.down('Escape')]);
   assert.equal(page.context().pages().length,1);
+});
+
+test('menu follows automatic translation, cancellation and keyboard toggles without duplicate commands', async t => {
+  const page = await setup(t, '<p>Auto translate me</p>', {'auto:https://reader.test':true});
+  await count(page,1);
+  assert.deepEqual(await menuLabels(page), ['恢复原文','打开设置']);
+  await toggle(page);
+  assert.deepEqual(await menuLabels(page), ['翻译正文','打开设置']);
+  await page.evaluate(() => {
+    document.querySelector('p').textContent = 'Slow response';
+    window.delay = 1200;
+  });
+  await toggle(page);
+  await page.waitForFunction(() => calls.length === 2);
+  assert.deepEqual(await menuLabels(page), ['恢复原文','打开设置']);
+  await menuToggle(page);
+  assert.ok(await page.evaluate(() => calls[1].aborted));
+  assert.deepEqual(await menuLabels(page), ['翻译正文','打开设置']);
+});
+
+test('single-paragraph mode resets the menu when the last selected paragraph is removed', async t => {
+  const page = await setup(t, '<article><p>Single paragraph</p></article>');
+  await page.locator('p').hover();
+  await page.keyboard.press('Alt+q');
+  await count(page,1);
+  assert.deepEqual(await menuLabels(page), ['恢复原文','打开设置']);
+  await page.locator('p').evaluate(p => p.remove());
+  await page.waitForFunction(() => menus.get(0).name === '翻译正文');
+  assert.deepEqual(await menuLabels(page), ['翻译正文','打开设置']);
 });
 
 test('settings preview fits a small screen and changes languages without translating the sample', async t => {
@@ -203,6 +238,7 @@ test('hover toggles a single paragraph and keyboard respects text entry', async 
   assert.deepEqual(await sent(page), ['Second paragraph']);
   await page.keyboard.press('Alt+q');
   await count(page, 0);
+  assert.deepEqual(await menuLabels(page), ['翻译正文','打开设置']);
   await page.locator('textarea').focus();
   await toggle(page);
   await page.waitForTimeout(300);

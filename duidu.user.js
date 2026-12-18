@@ -2,7 +2,7 @@
 // @name         沉浸式翻译
 // @name:en      Immersive Translate
 // @namespace    urn:duidu:userscript
-// @version      0.5.0
+// @version      0.5.1
 // @description  只翻译网页正文，支持 Google 和 OpenAI 兼容接口。Alt+S 切换正文翻译，Alt+Q 切换当前段落。
 // @homepageURL  https://github.com/xq-meng/immersive-translate.js
 // @updateURL    https://raw.githubusercontent.com/xq-meng/immersive-translate.js/main/duidu.user.js
@@ -759,6 +759,7 @@
         for (const set of [this.near, this.exceptions, this.manual]) {
           for (const el of set) if (!el.isConnected) set.delete(el);
         }
+        if (!this.full && !this.manual.size && session === this) return setPage(false);
         for (const root of this.roots) {
           if (this.full) this.scan(root);
           for (const el of this.near) if (root.contains(el)) this.dirty.add(el);
@@ -892,10 +893,16 @@
     updateUI();
   }
 
-  // Build the settings document only when requested from Tampermonkey.
+  let toggleMenuId, toggleMenuLabel;
   let settingsPage = null, painting = false;
 
   function updateUI() {
+    // Reuse the same command so its position stays fixed while translating.
+    const label = session ? '恢复原文' : '翻译正文';
+    if (label !== toggleMenuLabel) {
+      toggleMenuId = GM_registerMenuCommand(label, togglePage, toggleMenuId == null ? undefined : {id:toggleMenuId});
+      toggleMenuLabel = label;
+    }
     if (!settingsPage || painting) return;
     painting = true;
     queueMicrotask(() => {
@@ -1345,7 +1352,6 @@
     }
   }, true);
 
-  GM_registerMenuCommand('翻译正文 / 恢复原文', togglePage);
-  GM_registerMenuCommand('打开设置', openSettings);
   setPage(auto);
+  GM_registerMenuCommand('打开设置', openSettings);
 })();
