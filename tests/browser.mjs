@@ -98,14 +98,14 @@ test('two commands, no floating controls, and a new local tab for every settings
   assert.equal(await prefs.title(), '设置 · 沉浸式翻译');
   assert.match(prefs.url(), /^blob:/);
   assert.equal(await prefs.evaluate(() => window.opener === null), true);
-  assert.equal(await prefs.locator('select').inputValue(), 'fr');
+  assert.equal(await prefs.getByLabel('目标语言').inputValue(), 'fr');
   assert.equal(await prefs.locator('[data-style=tint]').getAttribute('aria-pressed'), 'true');
   assert.equal(await prefs.locator('.origin').innerText(), 'reader.test');
   const second = await openSettings(page);
   assert.notEqual(second.url(), prefs.url());
   assert.equal(page.context().pages().length, 3);
-  await second.locator('select').selectOption('ja');
-  await prefs.waitForFunction(() => document.querySelector('select').value === 'ja');
+  await second.getByLabel('目标语言').selectOption('ja');
+  await prefs.waitForFunction(() => document.querySelector('[aria-label="目标语言"]').value === 'ja');
   await second.close();
   assert.equal(prefs.isClosed(), false);
   assert.equal(await page.locator('[data-duidu-ui],button,dialog').count(), 0);
@@ -157,13 +157,76 @@ test('settings preview fits a small screen and changes languages without transla
   const prefs = await openSettings(page);
   await prefs.setViewportSize({width:350,height:720});
   await prefs.emulateMedia({colorScheme:'dark'});
-  await prefs.locator('select').selectOption('ja');
+  await prefs.getByLabel('目标语言').selectOption('ja');
+  await prefs.getByLabel('译文字体').selectOption({label:'Times New Roman'});
   await prefs.locator('[data-style=tint]').click();
   await prefs.getByRole('button', {name:'OpenAI 兼容'}).click();
   assert.equal(await prefs.locator('.sample span').getAttribute('lang'), 'ja');
+  assert.match(await prefs.locator('.sample span').evaluate(el => el.style.fontFamily), /Times New Roman/);
   assert.equal(await prefs.locator('.switch').isDisabled(), true);
   assert.ok(await prefs.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
   assert.deepEqual(await sent(page), []);
+});
+
+test('font changes update only translations, sync previews and persist without retranslation', async t => {
+  const page = await setup(t, `<style>article{font-family:monospace}span{font-family:Arial!important}</style>
+    <article><h1>Heading</h1><p>Opening paragraph</p></article>`, ai);
+  await toggle(page);
+  await count(page,2);
+  const prefs = await openSettings(page);
+  const other = await openSettings(page);
+  const font = prefs.getByLabel('译文字体');
+  const family = el => getComputedStyle(el).fontFamily;
+  assert.equal(await font.inputValue(), 'inherit');
+  assert.equal(await page.locator(output).first().evaluate(family), 'monospace');
+  assert.deepEqual((await font.locator('option').allTextContents()).slice(0,5), ['跟随网页','宋体','楷体','仿宋','黑体']);
+  const first = await page.locator(output).first().elementHandle();
+  await font.selectOption({label:'楷体'});
+  await other.waitForFunction(() => document.querySelector('[aria-label="译文字体"]').value === 'kai');
+  const preview = await prefs.locator('.sample span').evaluate(family);
+  assert.match(preview, /Kaiti SC/);
+  assert.match(preview, /KaiTi/);
+  assert.equal(await other.locator('.sample span').evaluate(family), preview);
+  assert.doesNotMatch(await prefs.locator('.sample p').evaluate(family), /Kaiti SC/);
+  assert.equal(await page.locator('p').evaluate(family), 'monospace');
+  assert.equal(await first.evaluate(family), preview);
+  await other.locator('[data-style=tint]').click();
+  await page.waitForFunction(() => document.querySelector('[data-duidu-text]').style.borderRadius);
+  assert.equal(await first.evaluate(el=>el.isConnected), true);
+  assert.equal(await page.locator(output).last().evaluate(family), preview);
+  assert.equal((await requests(page)).length, 1);
+
+  await page.locator('article').evaluate(el=>el.insertAdjacentHTML('beforeend','<p>Later paragraph</p>'));
+  await count(page,3);
+  assert.equal(await page.locator(output).last().evaluate(family), preview);
+  await other.getByLabel('译文字体').selectOption({label:'宋体'});
+  await page.waitForFunction(() => settings.font === 'song');
+  const settings = await page.evaluate(() => window.settings);
+  const fresh = await setup(t, '<p>New article</p>', settings);
+  await toggle(fresh);
+  await count(fresh,1);
+  assert.match(await fresh.locator(output).evaluate(family), /Songti SC.*SimSun/);
+  await font.selectOption({label:'跟随网页'});
+  await page.waitForFunction(() => settings.font === 'inherit');
+  assert.equal(await first.evaluate(family), 'monospace');
+  assert.equal((await requests(page)).length, 2);
+});
+
+test('manual translation uses the current font even when the selection changes mid-request', async t => {
+  const page = await setup(t, '<p>Translate just this line</p>', {font:'unknown'});
+  const prefs = await openSettings(page);
+  const font = prefs.getByLabel('译文字体');
+  assert.equal(await font.inputValue(), 'inherit');
+  await page.evaluate(() => window.delay = 500);
+  await page.locator('p').hover();
+  await page.keyboard.press('Alt+q');
+  await page.waitForFunction(() => calls.length === 1);
+  await font.selectOption({label:'仿宋'});
+  await page.waitForFunction(() => settings.font === 'fang');
+  await count(page,1);
+  assert.match(await page.locator(output).evaluate(el => el.style.fontFamily), /FangSong.*STFangsong/);
+  assert.equal((await requests(page)).length, 1);
+  assert.equal(await page.evaluate(() => calls[0].aborted), false);
 });
 
 test('closing the settings tab cancels a probe and never saves a draft', async t => {
@@ -187,7 +250,7 @@ test('a blocked window.open still uses a dedicated tab and never replaces the ar
   const before = await page.content();
   const prefs = await openSettings(page);
   assert.equal(await page.content(), before);
-  await prefs.locator('select').selectOption('de');
+  await prefs.getByLabel('目标语言').selectOption('de');
   await page.waitForFunction(() => settings.target === 'de');
   await prefs.close();
   assert.deepEqual(await sent(page), []);
@@ -331,7 +394,7 @@ test('rate limit, manual retry, style and target changes, site opt-in', async t 
   await count(page, 1);
   await prefs.locator('[data-style=tint]').click();
   assert.equal(await page.locator(output).evaluate(el => el.style.borderRadius), '0.35em');
-  await prefs.locator('select').selectOption('ja');
+  await prefs.getByLabel('目标语言').selectOption('ja');
   await page.locator(output + '[lang="ja"]').waitFor();
   await prefs.locator('.switch').check();
   assert.deepEqual(await page.evaluate(() => settings), { target:'ja', style:'tint', 'auto:https://reader.test':true });
@@ -429,7 +492,7 @@ test('configure, probe with sample only, save, translate and switch with separat
   await button(prefs, 'OpenAI 兼容').click();
   await page.locator(output).filter({hasText:'test-model'}).waitFor();
   assert.equal((await sent(page)).length, 3);
-  await prefs.locator('select').selectOption('ja');
+  await prefs.getByLabel('目标语言').selectOption('ja');
   await page.locator(output + '[lang="ja"]').waitFor();
   assert.match(await page.evaluate(() => calls[3].body.messages[0].content), /日本語/);
   await prefs.getByLabel('模型名称').fill('new-model');
@@ -665,7 +728,7 @@ test('manual shortcut can explicitly include a sidebar, with normal restore and 
   await page.keyboard.press('Alt+q');
   await count(page, 2);
   const prefs = await openSettings(page);
-  await prefs.locator('select').selectOption('ja');
+  await prefs.getByLabel('目标语言').selectOption('ja');
   await page.locator('aside [lang=ja]').waitFor();
   await count(page, 2);
   await page.locator('aside p').hover();

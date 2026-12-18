@@ -2,7 +2,7 @@
 // @name         沉浸式翻译
 // @name:en      Immersive Translate
 // @namespace    urn:duidu:userscript
-// @version      0.7.0
+// @version      0.8.0
 // @description  只翻译网页正文，支持 Google 和 OpenAI 兼容接口。Alt+S 切换正文翻译，Alt+Q 切换当前段落。
 // @homepageURL  https://github.com/xq-meng/immersive-translate.js
 // @updateURL    https://raw.githubusercontent.com/xq-meng/immersive-translate.js/main/duidu.user.js
@@ -30,6 +30,20 @@
     ko: '한국어', fr: 'Français', de: 'Deutsch', es: 'Español',
   };
   const styles = { line: '竖线', tint: '浅底', plain: '简洁' };
+  const fonts = {
+    inherit: {name:'跟随网页', family:'inherit'},
+    song: {name:'宋体', family:'"Songti SC", SimSun, STSong, "宋体", "Noto Serif CJK SC", serif'},
+    kai: {name:'楷体', family:'"Kaiti SC", KaiTi, STKaiti, KaiTi_GB2312, "楷体", "LXGW WenKai", "AR PL UKai CN", serif'},
+    fang: {name:'仿宋', family:'FangSong, STFangsong, FangSong_GB2312, "仿宋", "Songti SC", serif'},
+    hei: {name:'黑体', family:'"Heiti SC", SimHei, STHeiti, "黑体", "Noto Sans CJK SC", sans-serif'},
+    pingfang: {name:'苹方', family:'"PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif'},
+    yahei: {name:'微软雅黑', family:'"Microsoft YaHei", "微软雅黑", "PingFang SC", "Noto Sans CJK SC", sans-serif'},
+    sourceSerif: {name:'思源宋体', family:'"Source Han Serif SC", "Source Han Serif CN", "Noto Serif CJK SC", "Noto Serif SC", "Songti SC", SimSun, serif'},
+    sourceSans: {name:'思源黑体', family:'"Source Han Sans SC", "Source Han Sans CN", "Noto Sans CJK SC", "Noto Sans SC", "PingFang SC", "Microsoft YaHei", sans-serif'},
+    wenkai: {name:'霞鹜文楷', family:'"LXGW WenKai", "LXGW WenKai Screen", "霞鹜文楷", "Kaiti SC", KaiTi, STKaiti, serif'},
+    times: {name:'Times New Roman', family:'"Times New Roman", Times, serif'},
+    arial: {name:'Arial', family:'Arial, Helvetica, sans-serif'},
+  };
   let provider = GM_getValue('provider', 'google');
   let api = GM_getValue('api', null);
   const activeApi = () => provider === 'openai' ? api : null;
@@ -37,6 +51,8 @@
   const siteKey = () => (activeApi() ? 'auto-api:' + endpoint(api.base) + ':' : 'auto:') + location.origin;
   let target = GM_getValue('target', 'zh-CN');
   let style = GM_getValue('style', 'line');
+  let font = GM_getValue('font', 'inherit');
+  if (!Object.hasOwn(fonts, font)) font = 'inherit';
   let auto = GM_getValue(siteKey(), false);
 
   // Read only inline content owned by the current block. Nested blocks get their own turn.
@@ -699,7 +715,7 @@
     }
   }
 
-  function styleText(node, mode) {
+  function styleText(node, mode, family) {
     const line = mode === 'line', tint = mode === 'tint';
     const heading = node.parentElement?.matches('h1,h2,h3,h4,h5,h6');
     node.style.cssText = [
@@ -710,6 +726,11 @@
       line ? 'border-inline-start:2px solid #3eb29b;padding-inline-start:.72em' : '',
       tint ? 'padding:.25em .6em;background:rgba(54,175,150,.12);border-radius:.35em' : '',
     ].join(';');
+    node.style.setProperty('font-family', family, 'important');
+  }
+
+  function styleTranslation(node) {
+    styleText(node, style, fonts[font].family);
   }
 
   function render(part, value) {
@@ -721,7 +742,7 @@
     node.dir = 'auto';
     node.textContent = value.replace(/⟦\s*(\d+)\s*⟧/g, (match, id) => part.literals[id - 1] ?? match);
     part.end.after(node);
-    styleText(node, style);
+    styleTranslation(node);
     return node;
   }
 
@@ -1110,7 +1131,7 @@
     .buttons button {padding:9px 18px;background:var(--wash)}
     .buttons .save {background:#087563;color:#fff}
     .row + .row {margin-top:16px}
-    select {min-width:164px;font-size:14px}
+    select {width:172px;font-size:14px}
     .sample {padding:16px 18px; border-radius:10px; margin-top:20px; border:1px solid var(--border); overflow-wrap:anywhere}
     .sample p {color:var(--soft);font-size:15px}
     .sample span {margin-top:10px}
@@ -1138,7 +1159,7 @@
       .engines button {font-size:14px}
       h1 {font-size:23px}
       .modes {flex-wrap:wrap}
-      select {min-width:130px}
+      select {width:152px;padding-inline:8px}
       .buttons {gap:8px}
       .buttons button {padding:9px 12px}
     }
@@ -1180,7 +1201,7 @@
       if (!ready) return;
       if (resetService) { savedApi = GM_getValue('api', null); revision++; }
       send('preferences', {
-        style, target, auto, resetService, force, revision, enabled:!!activeApi() && !!savedApi,
+        style, font, target, auto, resetService, force, revision, enabled:!!activeApi() && !!savedApi,
         saved:savedApi && {base:savedApi.base, model:savedApi.model, hasKey:!!savedApi.key},
       });
     }
@@ -1215,7 +1236,7 @@
       if (type === 'ready' && !ready) {
         ready = true;
         URL.revokeObjectURL(url);
-        send('init', {host:location.host, languages, styles});
+        send('init', {host:location.host, languages, styles, fonts});
         sync(true);
         send('status', readingStatus());
         return;
@@ -1238,10 +1259,11 @@
         return;
       }
 
-      if (type === 'style' && Object.hasOwn(styles, data)) {
-        style = data;
-        GM_setValue('style', style);
-        if (session) for (const r of session.records.values()) r.nodes.forEach(node => styleText(node, style));
+      if ((type === 'style' && Object.hasOwn(styles, data)) || (type === 'font' && Object.hasOwn(fonts, data))) {
+        if (type === 'style') style = data;
+        else font = data;
+        GM_setValue(type, data);
+        if (session) for (const r of session.records.values()) r.nodes.forEach(styleTranslation);
       } else if (type === 'target' && Object.hasOwn(languages, data)) {
         target = data;
         GM_setValue('target', target);
@@ -1266,7 +1288,7 @@
     const doc = document;
     const channel = new BroadcastChannel(name);
     const send = (type, data) => channel.postMessage({type, data});
-    let saved, target, style, enabled;
+    let saved, target, style, fonts, font, enabled;
     let draftKey, keyEndpoint = '', dirty = false;
     const closing = () => send('close');
     window.addEventListener('pagehide', () => send('detach'), {once:true});
@@ -1347,16 +1369,24 @@
     feedback.setAttribute('role', 'status');
 
     const reading = card(left, '阅读偏好', 'M12 6C9 3 5 3 2 4v15c3-1 7-1 10 2 3-3 7-3 10-2V4c-3-1-7-1-10 2v15');
-    const langs = make(reading, 'label', 'row');
-    make(langs, 'span', '', '目标语言');
-    const select = make(langs, 'select');
-    select.setAttribute('aria-label', '目标语言');
+    function readingSelect(label, type) {
+      const row = make(reading, 'label', 'row');
+      make(row, 'span', '', label);
+      const select = make(row, 'select');
+      select.setAttribute('aria-label', label);
+      select.onchange = () => send(type, select.value);
+      return select;
+    }
+    const languageSelect = readingSelect('目标语言', 'target');
+    const fontSelect = readingSelect('译文字体', 'font');
     const modes = make(reading, 'div', 'row modes');
     make(modes, 'span', '', '译文样式');
     const choices = make(modes, 'div', 'choices');
     const sample = make(reading, 'div', 'sample');
     const original = make(sample, 'p');
     const preview = make(sample, 'span');
+    const fontHint = make(reading, 'p', 'notice', '未安装所选字体时，浏览器会使用替代字体。');
+    fontHint.hidden = true;
     const examples = {
       'zh-CN':'阅读让我们看见更广阔的世界。', 'zh-TW':'閱讀讓我們看見更廣闊的世界。',
       en:'Reading opens up a wider world.', ja:'読書は私たちの世界を広げてくれます。',
@@ -1385,12 +1415,14 @@
     }
 
     function preferences() {
-      select.value = target;
+      languageSelect.value = target;
+      fontSelect.value = font;
+      fontHint.hidden = font === 'inherit';
       for (const btn of choices.children) btn.setAttribute('aria-pressed', String(btn.dataset.style === style));
       original.textContent = examples[target === 'en' ? 'zh-CN' : 'en'];
       preview.textContent = examples[target];
       preview.lang = target;
-      styleText(preview, style);
+      styleText(preview, style, fonts[font].family);
     }
 
     function report(message = '', error = false) {
@@ -1428,7 +1460,6 @@
         '开启后，访问本站时会自动将正文发送至 ' + (enabled ? new URL(saved.base).host : 'Google 翻译') + '。';
     }
 
-    select.onchange = () => send('target', select.value);
     checkbox.onchange = () => send('auto', checkbox.checked);
     base.oninput = model.oninput = () => { dirty = true; cancelTest(); };
     clearKey.onclick = () => { dirty = true; setKey(''); };
@@ -1465,14 +1496,20 @@
     channel.onmessage = ({data:{type, data}}) => {
       if (type === 'init') {
         origin.textContent = data.host;
-        for (const [key, name] of Object.entries(data.languages)) make(select, 'option', '', name).value = key;
+        for (const [key, name] of Object.entries(data.languages)) make(languageSelect, 'option', '', name).value = key;
+        fonts = data.fonts;
+        for (const [key, {name, family}] of Object.entries(fonts)) {
+          const option = make(fontSelect, 'option', '', name);
+          option.value = key;
+          option.style.fontFamily = family;
+        }
         for (const [key, name] of Object.entries(data.styles)) {
           const btn = make(choices, 'button', '', name);
           btn.dataset.style = key;
           btn.onclick = () => send('style', key);
         }
       } else if (type === 'preferences') {
-        ({style, target, enabled} = data);
+        ({style, font, target, enabled} = data);
         preferences();
         checkbox.checked = data.auto;
         if (data.resetService) {
