@@ -26,14 +26,18 @@ try {
       window.GM_xmlhttpRequest = options => {
         const body = JSON.parse(options.data);
         const input = body.messages[1].content;
-        const items = input.startsWith('[{') ? JSON.parse(input) : [{id:1, text:input}];
+        const structured = body.response_format?.type === 'json_schema';
+        const items = structured ? Object.entries(JSON.parse(input)).map(([id,text]) => ({id,text}))
+          : input.startsWith('[{') ? JSON.parse(input) : [{id:1, text:input}];
         requests.push(items.length);
         const results = items.map(({id, text}) => ({id, text:'段落 ' + text.match(/Paragraph (\d+)/)[1]}));
         if (body.stream) {
           const encoder = new TextEncoder();
           const response = new ReadableStream({start(controller) {
             results.forEach((result,i) => setTimeout(() => {
-              const content = JSON.stringify(result) + '\n';
+              const content = structured
+                ? (i ? ',' : '{') + JSON.stringify(result.id) + ':' + JSON.stringify(result.text) + (i === results.length - 1 ? '}' : '')
+                : JSON.stringify(result) + '\n';
               controller.enqueue(encoder.encode('data: ' + JSON.stringify({choices:[{delta:{content}}]}) + '\n\n'));
               if (i === results.length - 1) {
                 controller.enqueue(encoder.encode('data: [DONE]\n\n'));
@@ -43,7 +47,8 @@ try {
           }});
           options.onloadstart({status:200, response});
         } else {
-          const content = items.length === 1 ? results[0].text : JSON.stringify(results);
+          const content = structured ? JSON.stringify(Object.fromEntries(results.map(({id,text}) => [id,text])))
+            : items.length === 1 ? results[0].text : JSON.stringify(results);
           const responseText = JSON.stringify({choices:[{message:{content}}]});
           setTimeout(() => options.onload({status:200,responseText}),150 + items.length * 15);
         }

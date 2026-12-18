@@ -14,7 +14,7 @@ after(async () => browser?.close());
 async function setup(t, html, settings = {}, url = 'https://reader.test/article') {
   const page = await browser.newPage({ viewport: { width: 1024, height: 760 } });
   const errors = [];
-  page.on('pageerror', error => errors.push(error.message));
+  page.on('pageerror', error => errors.push(error.stack || error.message));
   t.after(async () => {
     await page.close();
     assert.deepEqual(errors, []);
@@ -38,13 +38,14 @@ async function setup(t, html, settings = {}, url = 'https://reader.test/article'
       const body = options.headers['Content-Type'] === 'application/json' ? JSON.parse(options.data) : null;
       const text = body ? body.messages[1].content : new URLSearchParams(options.data).get('q');
       const lang = new URL(options.url).searchParams.get('tl');
-      const batch = body && body.messages[0].content.includes('JSON array');
-      const items = batch ? JSON.parse(text).map(row => row.text) : body ? [text] : text.split(/\n⟦P\d+⟧\n/);
+      const batch = body?.response_format?.type === 'json_schema';
+      const items = batch ? Object.values(JSON.parse(text)) : body ? [text] : text.split(/\n⟦P\d+⟧\n/);
       const { url, method, headers, anonymous, redirect } = options;
       const info = { text, items, lang, aborted: false, body, url, method, headers, anonymous, redirect };
       calls.push(info);
       const status = window.statusCode || 200;
-      const content = batch ? JSON.stringify(items.map((t,i) => ({id:i+1,text:body.model+' '+t}))) : body?.model+' '+text;
+      const content = batch ? JSON.stringify(Object.fromEntries(items.map((t,i) =>
+        ['p'+(i+1),body.model+' '+t]))) : body?.model+' '+text;
       const responseText = window.reply ?? JSON.stringify(body
         ? { choices: [{ message: { content } }] }
         : [[[items.map((t,i) => (i ? '\n⟦P'+i+'⟧\n' : '')+lang+' '+t).join(''), text]]]);
@@ -400,6 +401,7 @@ test('configure, probe with sample only, save, translate and switch with separat
   await button(prefs, '测试连接').click();
   await prefs.getByText(/连接成功/).waitFor();
   assert.deepEqual(await sent(page), ['Hello, world!']);
+  assert.equal(await page.evaluate(() => 'response_format' in calls[0].body), false);
   assert.deepEqual(await page.evaluate(() => settings), {});
   await button(prefs, '保存并启用').click();
   await menuToggle(page);
@@ -413,6 +415,7 @@ test('configure, probe with sample only, save, translate and switch with separat
   assert.equal(call.headers.Authorization, 'Bearer dummy-key');
   assert.equal(call.body.model, 'test-model');
   assert.equal(call.body.stream, false);
+  assert.equal('response_format' in call.body, false);
   assert.equal(call.body.messages[0].role, 'system');
   assert.match(call.body.messages[0].content, /zh-CN/);
   assert.deepEqual(call.body.messages[1], { role: 'user', content: 'Run ⟦1⟧ here.' });
@@ -739,7 +742,7 @@ for (const provider of ['google', 'openai']) {
   });
 }
 
-test('streamed JSON lines survive split UTF-8, arbitrary chunk boundaries, and out-of-order IDs', async t => {
+test('strict schema streams complete fields across split UTF-8, escapes, and out-of-order keys', async t => {
   const page = await setup(t, story(3), ai);
   await page.evaluate(() => {
     window.GM_xmlhttpRequest = options => {
@@ -763,24 +766,40 @@ test('streamed JSON lines survive split UTF-8, arbitrary chunk boundaries, and o
   });
   await toggle(page);
   await page.waitForFunction(() => !!window.emit);
-  await page.evaluate(() => { emit('{"id":2,"te'); emit('xt":"第二段"}\n'); });
+  const second = '第二段 "} , \\"p1\\":\\"fake\\" { 😄\n\\';
+  await page.evaluate(second => {
+    const prefix = '{\n "p2" : ' + JSON.stringify(second).slice(0,-1);
+    for (const ch of prefix) emit(ch);
+  }, second);
+  await page.waitForTimeout(60);
+  assert.equal(await page.locator(output).count(), 0);
+  await page.evaluate(() => emit('"'));
   await count(page,1);
-  assert.equal(await page.locator('p').nth(1).locator(output).innerText(),'第二段');
+  assert.equal(await page.locator('p').nth(1).locator(output).textContent(),second);
   const bar = page.locator(progress);
   assert.equal(await bar.getAttribute('aria-valuemax'), '3');
   assert.equal(await bar.getAttribute('aria-valuenow'), '1');
   assert.deepEqual(await bar.boundingBox(), {x:0,y:0,width:1024,height:4});
   assert.equal(await bar.evaluate(el => getComputedStyle(el).pointerEvents), 'none');
   await page.evaluate(() => {
-    emit('{"id":3,"text":"第三段"}\n{"id":1,"text":"第一段"}');
+    emit(', "p3":"\\u7b');
+    emit('2c三段", "p1":"第一段"}');
     end();
   });
   await count(page,3);
-  assert.deepEqual(await page.locator(output).allTextContents(),['第一段','第二段','第三段']);
+  assert.deepEqual(await page.locator(output).allTextContents(),['第一段',second,'第三段']);
   const log = await requests(page);
   assert.equal(log.length,1);
   assert.equal(log[0].stream,true);
-  assert.deepEqual(JSON.parse(log[0].messages[1].content).map(p => p.id),[1,2,3]);
+  assert.deepEqual(JSON.parse(log[0].messages[1].content), {
+    p1:'Story number 1', p2:'Story number 2', p3:'Story number 3',
+  });
+  assert.deepEqual(log[0].response_format, {
+    type:'json_schema', json_schema:{name:'translation',strict:true,schema:{
+      type:'object', required:['p1','p2','p3'], additionalProperties:false,
+      properties:{p1:{type:'string'},p2:{type:'string'},p3:{type:'string'}},
+    }},
+  });
   await bar.waitFor({state:'detached'});
 });
 
@@ -790,7 +809,7 @@ test('one missing ID uses one single request, unrelated IDs are ignored', async 
     const request = window.GM_xmlhttpRequest;
     window.GM_xmlhttpRequest = options => {
       if (!calls.length) window.reply = JSON.stringify({choices:[{message:{content:
-        '{"id":3,"text":"Third answer"}\n{"id":99,"text":"Stray"}\n{"id":1,"text":"First answer"}'}}]});
+        '{"p3":"Third answer","p99":"Stray","p02":"Wrong key","p1":"First answer","p1":"Duplicate"}'}}]});
       else window.reply = null;
       return request(options);
     };
@@ -801,6 +820,7 @@ test('one missing ID uses one single request, unrelated IDs are ignored', async 
   assert.equal(log.length,2);
   assert.deepEqual(log[1].items,['Story number 2']);
   assert.equal(log[1].body.stream,false);
+  assert.equal('response_format' in log[1].body, false);
   assert.deepEqual(await page.locator(output).allTextContents(),['First answer','test-model Story number 2','Third answer']);
 });
 
@@ -809,7 +829,7 @@ test('three missing paragraphs out of ten share one retry with fresh IDs', async
   await page.evaluate(() => {
     const request = window.GM_xmlhttpRequest;
     window.GM_xmlhttpRequest = options => {
-      const content = [10,8,7,5,4,3,1].map(id => JSON.stringify({id,text:'Result '+id})).join('\n');
+      const content = JSON.stringify(Object.fromEntries([10,8,7,5,4,3,1].map(id => ['p'+id,'Result '+id])));
       window.reply = calls.length ? null : JSON.stringify({choices:[{message:{content}}]});
       window.delay = calls.length ? 250 : 10;
       return request(options);
@@ -820,11 +840,53 @@ test('three missing paragraphs out of ten share one retry with fresh IDs', async
   await count(page,10);
   const log = await requests(page);
   assert.deepEqual(log.map(call => call.items.length), [10,3]);
-  assert.deepEqual(JSON.parse(log[1].text), [
-    {id:1,text:'Story number 2'}, {id:2,text:'Story number 6'}, {id:3,text:'Story number 9'},
-  ]);
+  assert.deepEqual(JSON.parse(log[1].text), {
+    p1:'Story number 2', p2:'Story number 6', p3:'Story number 9',
+  });
+  const schema = log[1].body.response_format.json_schema.schema;
+  assert.deepEqual(schema.required, ['p1','p2','p3']);
+  assert.deepEqual(Object.keys(schema.properties), schema.required);
   assert.deepEqual(await page.locator(output).allTextContents(), Array.from({length:10}, (_, i) =>
     ([2,6,9].includes(i+1) ? 'test-model Story number ' : 'Result ') + (i+1)));
+});
+
+test('nested fields, non-strings and whitespace are never accepted as translations', async t => {
+  const page = await setup(t, story(5), ai);
+  await page.evaluate(() => {
+    const request = window.GM_xmlhttpRequest;
+    window.GM_xmlhttpRequest = options => {
+      const content = JSON.stringify({
+        p1:{p2:'Wrong'}, p2:['Wrong',{p1:'Wrong'}], p3:17, p4:'   ', p5:'Fifth answer',
+      });
+      window.reply = calls.length ? null : JSON.stringify({choices:[{message:{content}}]});
+      return request(options);
+    };
+  });
+  await toggle(page);
+  await count(page,5);
+  const log = await requests(page);
+  assert.deepEqual(log.map(c=>c.items.length), [5,4]);
+  assert.deepEqual(log[1].items, log[0].items.slice(0,4));
+  assert.equal(await page.locator(output).last().textContent(), 'Fifth answer');
+});
+
+test('buffered SSE ending mid-string keeps the last complete field and groups the rest', async t => {
+  const page = await setup(t, story(3), ai);
+  await page.evaluate(() => {
+    const request = window.GM_xmlhttpRequest;
+    window.GM_xmlhttpRequest = options => {
+      const packet = {choices:[{delta:{content:'{"p2":"Complete","p1":"Cut off'},finish_reason:'length'}]};
+      window.reply = calls.length ? null : 'data: ' + JSON.stringify(packet) + '\n\ndata: [DONE]\n\n';
+      return request(options);
+    };
+  });
+  await toggle(page);
+  await count(page,3);
+  const log = await requests(page);
+  assert.deepEqual(log.map(c=>c.items.length), [3,2]);
+  assert.deepEqual(log[1].items, ['Story number 1','Story number 3']);
+  assert.deepEqual(await page.locator(output).allTextContents(),
+    ['test-model Story number 1','Complete','test-model Story number 3']);
 });
 
 test('retries stay separate from new paragraphs and from other incomplete batches', async t => {
@@ -835,7 +897,7 @@ test('retries stay separate from new paragraphs and from other incomplete batche
       window.reply = null;
       if (calls.length < 2) {
         const rows = JSON.parse(JSON.parse(options.data).messages[1].content);
-        const content = JSON.stringify(rows.slice(2).map(({id,text}) => ({id,text:'test-model '+text})));
+        const content = JSON.stringify(Object.fromEntries(Object.entries(rows).slice(2).map(([key,text]) => [key,'test-model '+text])));
         window.reply = JSON.stringify({choices:[{message:{content}}]});
       }
       return request(options);
@@ -854,7 +916,7 @@ test('a second omission stops automatic retries and manual retry keeps successfu
   await page.evaluate(() => {
     const request = window.GM_xmlhttpRequest;
     window.GM_xmlhttpRequest = options => {
-      const content = ['[]', '{"id":2,"text":"Second result"}'][calls.length];
+      const content = ['{}', '{"p2":"Second result"}'][calls.length];
       window.reply = content ? JSON.stringify({choices:[{message:{content}}]}) : null;
       return request(options);
     };
@@ -910,6 +972,7 @@ test('stream rejection retries the same endpoint without streaming and remembers
     const request = window.GM_xmlhttpRequest;
     window.GM_xmlhttpRequest = options => {
       window.statusCode = JSON.parse(options.data).stream ? 422 : 200;
+      window.reply = window.statusCode === 422 ? '{"error":{"message":"Streaming is not supported"}}' : null;
       return request(options);
     };
   });
@@ -919,7 +982,34 @@ test('stream rejection retries the same endpoint without streaming and remembers
   await count(page,5);
   const log = await requests(page);
   assert.deepEqual(log.map(c=>c.body.stream),[true,false,false]);
+  assert.deepEqual(log[0].body.response_format,log[1].body.response_format);
+  assert.ok(log.every(c=>c.body.response_format.json_schema.strict));
   assert.ok(log.every(c=>c.url===log[0].url));
+});
+
+test('a rejected schema pauses the queue without downgrading or exposing the error body', async t => {
+  const page = await setup(t, story(32), ai);
+  await page.evaluate(() => {
+    window.GM_xmlhttpRequest = options => {
+      calls.push(JSON.parse(options.data));
+      const error = {param:'response_format',message:'json_schema request rejected with stream=true. Sensitive details'};
+      const response = new Response(JSON.stringify({error})).body;
+      options.onloadstart({status:400,response});
+      options.onload({status:400});
+      return {abort() { options.onabort(); }};
+    };
+  });
+  await toggle(page);
+  const prefs = await openSettings(page);
+  await prefs.locator('.failure').waitFor();
+  const message = await prefs.locator('.failure').textContent();
+  assert.match(message, /JSON Schema/);
+  assert.doesNotMatch(message, /Sensitive details/);
+  await page.waitForTimeout(420);
+  const log = await requests(page);
+  assert.equal(log.length,1);
+  assert.equal(log[0].response_format.type,'json_schema');
+  assert.equal(await page.locator(output).count(),0);
 });
 
 test('rate limit pauses all pending batches without per-paragraph fallbacks', async t => {
@@ -977,13 +1067,13 @@ test('batch sizes, concurrent requests and first-screen budget stay bounded', as
   assert.ok(log.every(c=>c.items.length<=15 && c.items.join('').length<=3000));
 });
 
-test('truncated JSON lines and corrupted placeholders preserve good IDs and retry only damaged ones', async t => {
+test('truncated JSON and corrupted placeholders preserve complete fields and retry only damaged ones', async t => {
   const page = await setup(t, '<article><p>Keep <code>value</code></p><p>Second item</p><p>Third item</p></article>',ai);
   await page.evaluate(() => {
     const request = window.GM_xmlhttpRequest;
     window.GM_xmlhttpRequest = options => {
       window.reply = !calls.length ? JSON.stringify({choices:[{finish_reason:'length',message:{content:
-        '{"id":1,"text":"Missing placeholder"}\n{"id":2,"text":"Good"}\n{"id":3,"tex'}}]}) : null;
+        '{"p1":"Missing placeholder","p2":"Good","p3":"Unfinished'}}]}) : null;
       return request(options);
     };
   });
@@ -1001,7 +1091,7 @@ test('stopping an active stream clears early translations and prevents late writ
     window.GM_xmlhttpRequest = options => {
       const response = new ReadableStream({start(controller) {
         window.emit = id => {
-          const content=JSON.stringify({id,text:'Item '+id})+'\n';
+          const content = id === 1 ? '{"p1":"Item 1"' : ',"p2":"Item 2"}';
           controller.enqueue(new TextEncoder().encode('data: '+JSON.stringify({choices:[{delta:{content}}]})+'\n\n'));
           if (id===2) controller.close();
         };
