@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { test, before, after } from 'node:test';
 
-const code = await readFile(new URL('../duidu.user.js', import.meta.url), 'utf8');
+const code = await readFile(new URL('../immersive-translate.user.js', import.meta.url), 'utf8');
 let browser;
 before(async () => {
   browser = await chromium.launch({ executablePath: process.env.BROWSER_PATH });

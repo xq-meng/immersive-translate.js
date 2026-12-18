@@ -2,11 +2,11 @@
 // @name         沉浸式翻译
 // @name:en      Immersive Translate
 // @namespace    urn:duidu:userscript
-// @version      0.12.0
+// @version      0.12.1
 // @description  自动翻译网页正文和评论，默认跳过简繁中文和未标注语言的页面。支持 Google 和 OpenAI 兼容接口。Alt+S 切换正文翻译，Alt+Q 切换当前段落。
 // @homepageURL  https://github.com/xq-meng/immersive-translate.js
-// @updateURL    https://raw.githubusercontent.com/xq-meng/immersive-translate.js/main/duidu.user.js
-// @downloadURL  https://raw.githubusercontent.com/xq-meng/immersive-translate.js/main/duidu.user.js
+// @updateURL    https://raw.githubusercontent.com/xq-meng/immersive-translate.js/main/immersive-translate.user.js
+// @downloadURL  https://raw.githubusercontent.com/xq-meng/immersive-translate.js/main/immersive-translate.user.js
 // @match        https://*/*
 // @match        http://*/*
 // @run-at       document-idle

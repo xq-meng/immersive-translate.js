@@ -2,18 +2,18 @@
 
 一个独立的 [Tampermonkey](https://www.tampermonkey.net/) 用户脚本，在网页正文下方逐段显示译文。默认使用免密钥的 Google 翻译，目标语言为简体中文。也可以接入自己的 OpenAI 兼容服务。
 
-**[首次安装](https://raw.githubusercontent.com/xq-meng/immersive-translate.js/main/duidu.user.js)** · [查看源码](./duidu.user.js) · [设置页预览](./api-settings.png)
+**[安装沉浸式翻译](https://raw.githubusercontent.com/xq-meng/immersive-translate.js/main/immersive-translate.user.js)** · [查看源码](./immersive-translate.user.js) · [设置页预览](./api-settings.png)
 
 **v0.11.0 起默认自动翻译，跳过简体中文、繁体中文和没有语言标记的页面。** 安装或升级后，脚本会自动把视口附近待翻译的正文和评论发送给已选服务。使用按量付费的 API 可能产生费用。可在「打开设置」→「自动翻译」中关闭「默认翻译」，或添加不翻译的语言和网站。
 
-**从旧版升级**　从 v0.5.0 起，原「对读」更名为「沉浸式翻译」。在篡改猴管理面板中找到已安装的脚本，点击「最后更新」列检查更新，再刷新正在阅读的网页。这样可以沿用原脚本的配置，避免重复安装。
+**从旧版升级**　从 v0.12.1 起，脚本文件更名为 `immersive-translate.user.js`，旧更新地址已停用。使用 v0.12.0 或更早版本时，请点击上方安装链接，按篡改猴提示更新或重新安装一次，再刷新正在阅读的网页。后续版本将使用新地址检查更新。
 
 ![双语阅读示例，使用本地样文和模拟译文](./preview.png)
 
 ## 安装与使用
 
 1. 安装 Tampermonkey（篡改猴）。在较新的 Chromium 浏览器中，打开该扩展的详情页，开启「允许运行用户脚本」。具体位置见 [Tampermonkey 官方说明](https://www.tampermonkey.net/faq.php?q=Q209)。
-2. 点击 [安装沉浸式翻译](https://raw.githubusercontent.com/xq-meng/immersive-translate.js/main/duidu.user.js)，在篡改猴弹出的页面中确认安装。
+2. 点击 [安装沉浸式翻译](https://raw.githubusercontent.com/xq-meng/immersive-translate.js/main/immersive-translate.user.js)，在篡改猴弹出的页面中确认安装。
 3. 刷新一篇标注为英语的文章，默认会在原文下方显示译文。点击浏览器工具栏中的篡改猴图标，可以看到以下两项菜单命令。
 
 | 菜单命令 | 用途 |
@@ -29,7 +29,7 @@
 
 安装后，Tampermonkey 会按你的更新设置检查 GitHub 上的版本。手动复制且没有更新地址的旧版，可以在原脚本编辑器中粘贴新版源码并保存。
 
-维护脚本时，保留现有文件名和 `@namespace`，递增 `duidu.user.js` 中的 `@version` 后推送到 `main`。安装和更新使用同一个链接，详见 [Tampermonkey 更新说明](https://www.tampermonkey.net/documentation.php?locale=zh_CN&q=update_url)。
+维护脚本时，保留现有文件名和 `@namespace`，递增 `immersive-translate.user.js` 中的 `@version` 后推送到 `main`。安装和更新使用同一个链接，详见 [Tampermonkey 更新说明](https://www.tampermonkey.net/documentation.php?locale=zh_CN&q=update_url)。
 
 ## 自动翻译
 

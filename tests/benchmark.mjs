@@ -5,7 +5,7 @@ import { readFile } from 'node:fs/promises';
 import assert from 'node:assert/strict';
 
 const scripts = process.argv.slice(2);
-if (!scripts.length) scripts.push(new URL('../duidu.user.js', import.meta.url));
+if (!scripts.length) scripts.push(new URL('../immersive-translate.user.js', import.meta.url));
 const browser = await chromium.launch({ executablePath: process.env.BROWSER_PATH });
 const text = 'A well-designed page lets the reader follow the story without interruptions. Each section contains a different observation, and the next section continues the argument. ';
 const sample = Array.from({length:100}, (_,i) => ('Paragraph ' + i + '. ' + text.repeat(2)).slice(0,200));
