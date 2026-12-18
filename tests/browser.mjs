@@ -644,7 +644,7 @@ test('layout classes above main do not hide the article or enable sidebars insid
 
 const redditURL = 'https://www.reddit.com/r/PhD/comments/1hwv4cf/how_to_prepare_for_a_viva_if_you_want_to_pass/?rdt=48776';
 
-test('Reddit permalink translates only the matching title and post body, even with layout and slot wrappers', async t => {
+test('Reddit matches the current title, post and comment bodies across layout and slot wrappers', async t => {
   const page = await setup(t, `
     <shreddit-app><div class="grid-container theme-rpl grid flex-nav-expanded">
     <div class="main-container grid fixed-sidebar xs:[&.flex-sidebar]:grid-cols-2">
@@ -662,18 +662,52 @@ test('Reddit permalink translates only the matching title and post body, even wi
         </shreddit-post-text-body>
         <p>Voting and sharing</p>
       </shreddit-post>
-      <shreddit-comment-tree><shreddit-comment><article><p>A reply to this post</p></article></shreddit-comment></shreddit-comment-tree>
+      <shreddit-comment-tree id="comment-tree" post-id="t3_1hwv4cf"><section aria-label="Comments">
+        <p>Sort comments by</p>
+        <shreddit-comment postid="t3_1hwv4cf" aria-hidden="false">
+          <details role="article" aria-label="Comment from an author" open>
+            <summary><p>User name and score</p></summary>
+            <div class="grid comment-main-grid"><div class="min-w-0">
+              <div slot="comment" id="t1_aaa-comment-rtjson-content">
+                <div id="t1_aaa-post-rtjson-content"><p>A reply to this post</p>
+                  <p>Read the <strong>second</strong> chapter.</p><button>Like this</button>
+                  <p translate="no">Excluded text</p><p hidden>Hidden in reply</p>
+                </div>
+              </div>
+              <div slot="actionRow"><p>Share this comment</p></div>
+              <div contenteditable="true"><p>Unsent draft</p></div>
+            </div></div>
+            <div id="comment-children">
+              <shreddit-comment postid="t3_1hwv4cf" slot="children-t1_aaa-0">
+                <div slot="comment"><p>Nested reply</p></div>
+              </shreddit-comment>
+            </div>
+          </details>
+        </shreddit-comment>
+        <shreddit-comment postid="t3_other"><div slot="comment"><p>Wrong post</p></div></shreddit-comment>
+        <shreddit-comment is-comment-deleted><div slot="comment"><p>Deleted comment</p></div></shreddit-comment>
+        <shreddit-comment><article><p>Another response</p></article></shreddit-comment>
+      </section></shreddit-comment-tree>
+      <shreddit-comment-tree post-id="t3_other">
+        <shreddit-comment><div slot="comment"><p>Other thread</p></div></shreddit-comment>
+      </shreddit-comment-tree>
       <article><p>Related story</p></article>
-    </main><aside><p>Community details</p></aside></div></div></shreddit-app>`, {}, redditURL);
+    </main><aside><p>Community details</p>
+      <shreddit-comment-tree post-id="t3_1hwv4cf">
+        <shreddit-comment><div slot="comment"><p>Sidebar quote</p></div></shreddit-comment>
+      </shreddit-comment-tree>
+    </aside></div></div></shreddit-app>`, {}, redditURL);
   await toggle(page);
-  await count(page, 3);
+  await count(page, 7);
   await page.waitForTimeout(320);
-  assert.deepEqual((await sent(page)).sort(), ['Check the figures.', 'Preparing for a defence', 'Start with the thesis.']);
+  assert.deepEqual((await sent(page)).sort(), ['A reply to this post', 'Another response', 'Check the figures.',
+    'Nested reply', 'Preparing for a defence', 'Read the second chapter.', 'Start with the thesis.']);
+  assert.equal(await page.locator('shreddit-comment ' + output).count(), 4);
   await toggle(page);
   await count(page, 0);
 });
 
-test('Reddit waits for the current post, follows late slots and switches posts without translating replies', async t => {
+test('Reddit waits for late slots and keeps only the active discussion when navigating between posts', async t => {
   const page = await setup(t, `
     <main><article><p>Unrelated recommendation</p></article>
     <shreddit-comment><p>Early comment</p></shreddit-comment></main>`,
@@ -685,20 +719,55 @@ test('Reddit waits for the current post, follows late slots and switches posts w
   await count(page, 1);
   await page.locator('shreddit-post div').evaluate(el => el.slot = 'text-body');
   await count(page, 2);
+  await page.locator('main').evaluate(el=>el.insertAdjacentHTML('beforeend',
+    '<shreddit-comment-tree post-id="t3_1hwv4cf"><shreddit-comment><div slot="comment"><p>First reply</p></div></shreddit-comment></shreddit-comment-tree>'));
+  await count(page, 3);
   await page.evaluate(() => {
     history.pushState({}, '', '/r/test/comments/next2/another_post/');
     document.querySelector('main').insertAdjacentHTML('afterbegin',
-      '<shreddit-post id="t3_next2"><h1 slot="title">Second title</h1><div slot="text-body"><p>Second post</p></div></shreddit-post>');
+      '<shreddit-post id="t3_next2"><h1 slot="title">Second title</h1><div slot="text-body"><p>Second post</p></div></shreddit-post>' +
+      '<shreddit-comment-tree post-id="t3_next2"><shreddit-comment><div slot="comment"><p>Second reply</p></div></shreddit-comment></shreddit-comment-tree>');
   });
   await page.locator('#t3_next2 p ' + output).waitFor();
-  await count(page, 2);
+  await count(page, 3);
+  assert.equal(await page.locator('shreddit-comment ' + output).innerText(), 'zh-CN Second reply');
   assert.equal(await page.locator('#t3_1hwv4cf ' + output).count(), 0);
-  assert.deepEqual((await sent(page)).sort(), ['First post', 'First title', 'Second post', 'Second title']);
+  assert.deepEqual((await sent(page)).sort(), ['First post', 'First reply', 'First title', 'Second post', 'Second reply', 'Second title']);
   await page.evaluate(() => history.back());
   await page.locator('#t3_1hwv4cf p ' + output).waitFor();
-  await count(page, 2);
+  await count(page, 3);
+  assert.equal(await page.locator('shreddit-comment ' + output).innerText(), 'zh-CN First reply');
   assert.equal(await page.locator('#t3_next2 ' + output).count(), 0);
-  assert.equal((await sent(page)).length, 4);
+  assert.equal((await sent(page)).length, 6);
+});
+
+test('Reddit translates expanded and lazy replies without resending earlier comments', async t => {
+  const page = await setup(t, `<main><shreddit-post id="t3_1hwv4cf"><h1 slot="title">Main title</h1></shreddit-post>
+    <shreddit-comment-tree><shreddit-comment postid="t3_1hwv4cf">
+      <details><summary>Show thread</summary>
+        <div slot="comment"><p>Initially folded</p></div>
+        <shreddit-comment aria-hidden="true"><div id="t1_bbb-comment-rtjson-content"><p>Nested text</p></div></shreddit-comment>
+      </details>
+    </shreddit-comment>
+    <shreddit-comment id="far" style="display:block;margin-top:4200px"><div slot="comment"><p>Far away</p></div></shreddit-comment>
+    </shreddit-comment-tree></main>`, ai, redditURL);
+  await toggle(page);
+  await count(page,1);
+  await page.waitForTimeout(300);
+  assert.deepEqual(await sent(page),['Main title']);
+  await page.locator('summary').click();
+  await count(page,2);
+  await page.locator('shreddit-comment[aria-hidden]').evaluate(el=>el.setAttribute('aria-hidden','false'));
+  await count(page,3);
+  await page.locator('details').evaluate(el=>el.insertAdjacentHTML('beforeend',
+    '<shreddit-comment><div slot="comment">Thanks</div><button>Vote</button></shreddit-comment>'));
+  await count(page,4);
+  assert.deepEqual(await sent(page), ['Main title','Initially folded','Nested text','Thanks']);
+  await page.locator('#far').scrollIntoViewIfNeeded();
+  await count(page,5);
+  assert.deepEqual(await sent(page), ['Main title','Initially folded','Nested text','Thanks','Far away']);
+  await toggle(page);
+  await count(page,0);
 });
 
 test('no prose means no requests until the main content arrives, including SPA replacements', async t => {

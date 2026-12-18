@@ -2,7 +2,7 @@
 // @name         沉浸式翻译
 // @name:en      Immersive Translate
 // @namespace    urn:duidu:userscript
-// @version      0.8.0
+// @version      0.9.0
 // @description  只翻译网页正文，支持 Google 和 OpenAI 兼容接口。Alt+S 切换正文翻译，Alt+Q 切换当前段落。
 // @homepageURL  https://github.com/xq-meng/immersive-translate.js
 // @updateURL    https://raw.githubusercontent.com/xq-meng/immersive-translate.js/main/duidu.user.js
@@ -103,10 +103,10 @@
     return EXTRA_NAME.test(name) || /^(评论区?|相关推荐|推荐阅读|侧边栏|目录|广告|分享)$/.test(el.getAttribute('aria-label'));
   }
 
-  function allowed(el) {
+  function allowed(el, stopAt = document.body) {
     if (!el.isConnected || el.closest(EXCLUDED)) return false;
     let aboveMain = false;
-    for (let node = el; node && node !== document.body; node = node.parentElement) {
+    for (let node = el; node && node !== stopAt; node = node.parentElement) {
       if (extra(node, aboveMain)) return false;
       if (!aboveMain && node.matches('main,[role="main"]')) aboveMain = true;
     }
@@ -170,11 +170,34 @@
   }
 
   const REDDIT = /^(?:(?:www|sh|new|m)\.)?reddit\.com$/.test(location.hostname);
+  const COMMENT_BODY = '[slot="comment"]:not(shreddit-comment),[id^="t1_"][id$="-comment-rtjson-content"],shreddit-comment > article:not([slot])';
 
   function redditPostId() {
     if (!REDDIT) return null;
     const match = location.pathname.match(/^\/(?:r\/[^/]+\/|user\/[^/]+\/)?comments\/([a-z0-9]+)(?:\/|$)/i);
     return match ? 't3_' + match[1].toLowerCase() : null;
+  }
+
+  function redditTreeMatches(tree, postId) {
+    if (tree.closest('aside,[role="complementary"],shreddit-post,[role="feed"],.sidebar,.recommendations,.related-posts')) return false;
+    const id = tree.getAttribute('post-id') || tree.getAttribute('postid');
+    if (id) return id === postId;
+    // Some layouts supply the post ID only on individual comments.
+    const post = document.getElementById(postId);
+    return !!post && tree.closest(MAIN) === post.closest(MAIN);
+  }
+
+  function redditCommentAllowed(el, tree, postId) {
+    const body = el.closest(COMMENT_BODY);
+    const comment = body?.closest('shreddit-comment');
+    if (!comment || el.closest('shreddit-comment') !== comment || !redditTreeMatches(tree, postId)) return false;
+    const id = comment.getAttribute('postid') || comment.getAttribute('post-id');
+    if (id && id !== postId) return false;
+    if (comment.hasAttribute('is-comment-deleted') ||
+        el.closest('shreddit-comment[collapsed],details:not([open]),summary,shreddit-comment-action-row')) return false;
+    // The body and its ancestors are themselves labelled "comment". Keep all
+    // visibility and editor exclusions, but check unrelated UI only inside it.
+    return allowed(el, body);
   }
 
   function mainRegions(postId) {
@@ -183,7 +206,8 @@
       const post = document.getElementById(postId);
       const title = document.getElementById('post-title-' + postId) || post?.querySelector('h1[slot="title"]');
       const body = document.getElementById(postId + '-post-rtjson-content') || post?.querySelector('[slot="text-body"]');
-      return [title, body].filter(el => el && allowed(el));
+      const trees = [...document.querySelectorAll('shreddit-comment-tree')].filter(tree => redditTreeMatches(tree, postId));
+      return [title, body].filter(el => el && allowed(el)).concat(trees);
     }
     const candidates = (root, selector) => [...root.querySelectorAll(selector)].filter(el =>
       allowed(el) && (visible(el) || getComputedStyle(el).display === 'contents'));
@@ -225,7 +249,7 @@
 
   function readBlock(el, manual = false) {
     if (!el.isConnected || el.closest(EXCLUDED) || !visible(el)) return [];
-    const outsideArticle = !manual && !el.closest(PROSE);
+    const outsideArticle = !manual && !el.closest(PROSE) && !(REDDIT && el.closest(COMMENT_BODY));
     const generic = outsideArticle && el.matches('div,li,td,th,section,main,body');
     if (outsideArticle && el.closest('header') && !el.matches('h1')) return [];
     if (generic) {
@@ -784,7 +808,8 @@
         subtree: true, childList: true, characterData: true,
         attributes: true, attributeOldValue: true,
         attributeFilter: ['hidden', 'open', 'aria-hidden', 'translate', 'contenteditable', 'role', 'class', 'id',
-          'aria-label', 'aria-labelledby', 'itemprop', 'data-testid', ...(REDDIT ? ['slot'] : [])],
+          'aria-label', 'aria-labelledby', 'itemprop', 'data-testid',
+          ...(REDDIT ? ['slot', 'post-id', 'postid', 'collapsed', 'is-comment-deleted'] : [])],
       });
       if (full && REDDIT) window.navigation?.addEventListener('currententrychange', () => this.changed([]),
         { signal: this.controller.signal });
@@ -792,7 +817,11 @@
     }
 
     inContent(el) {
-      return (!REDDIT || this.postId === redditPostId()) && this.regions.some(root => root.contains(el)) && allowed(el);
+      if (REDDIT && this.postId !== redditPostId()) return false;
+      const region = this.regions.find(root => root.contains(el));
+      if (!region) return false;
+      return this.postId && region.matches('shreddit-comment-tree')
+        ? redditCommentAllowed(el, region, this.postId) : allowed(el);
     }
 
     selectContent() {
@@ -806,6 +835,11 @@
     }
 
     scan(root) {
+      // Observe only the text slots, including replies inserted after expansion.
+      if (this.postId && root.closest('shreddit-comment-tree') && !root.closest(COMMENT_BODY)) {
+        for (const body of root.querySelectorAll(COMMENT_BODY)) this.scan(body);
+        return;
+      }
       if (!this.inContent(root)) return;
       if (root.matches(BLOCK)) this.viewport.observe(root);
       for (const el of root.querySelectorAll(BLOCK)) this.viewport.observe(el);
@@ -839,7 +873,8 @@
       if (this.timer || (!this.roots.size && !this.dirty.size)) return;
       this.timer = setTimeout(() => {
         this.timer = null;
-        if (this.full && (!this.regions.length || this.regions.some(el => !allowed(el)) ||
+        if (this.full && (!this.regions.length || this.regions.some(el =>
+            el.matches('shreddit-comment-tree') ? !el.isConnected : !allowed(el)) ||
             [...this.roots].some(el => this.regions.includes(el) || el.matches(LANDMARK) || el.querySelector(LANDMARK) ||
               !this.regions.some(root => root.contains(el))))) this.selectContent();
         for (const el of this.records.keys()) {
