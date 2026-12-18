@@ -588,7 +588,7 @@ test('streamed JSON lines survive split UTF-8, arbitrary chunk boundaries, and o
   assert.deepEqual(JSON.parse(log[0].messages[1].content).map(p => p.id),[1,2,3]);
 });
 
-test('missing IDs are retried alone, unrelated IDs are ignored', async t => {
+test('one missing ID uses one single request, unrelated IDs are ignored', async t => {
   const page = await setup(t, story(3), ai);
   await page.evaluate(() => {
     const request = window.GM_xmlhttpRequest;
@@ -604,7 +604,93 @@ test('missing IDs are retried alone, unrelated IDs are ignored', async t => {
   const log = await requests(page);
   assert.equal(log.length,2);
   assert.deepEqual(log[1].items,['Story number 2']);
+  assert.equal(log[1].body.stream,false);
   assert.deepEqual(await page.locator(output).allTextContents(),['First answer','test-model Story number 2','Third answer']);
+});
+
+test('three missing paragraphs out of ten share one retry with fresh IDs', async t => {
+  const page = await setup(t, story(10), ai);
+  await page.evaluate(() => {
+    const request = window.GM_xmlhttpRequest;
+    window.GM_xmlhttpRequest = options => {
+      const content = [10,8,7,5,4,3,1].map(id => JSON.stringify({id,text:'Result '+id})).join('\n');
+      window.reply = calls.length ? null : JSON.stringify({choices:[{message:{content}}]});
+      window.delay = calls.length ? 250 : 10;
+      return request(options);
+    };
+  });
+  await toggle(page);
+  await count(page,7);
+  await count(page,10);
+  const log = await requests(page);
+  assert.deepEqual(log.map(call => call.items.length), [10,3]);
+  assert.deepEqual(JSON.parse(log[1].text), [
+    {id:1,text:'Story number 2'}, {id:2,text:'Story number 6'}, {id:3,text:'Story number 9'},
+  ]);
+  assert.deepEqual(await page.locator(output).allTextContents(), Array.from({length:10}, (_, i) =>
+    ([2,6,9].includes(i+1) ? 'test-model Story number ' : 'Result ') + (i+1)));
+});
+
+test('retries stay separate from new paragraphs and from other incomplete batches', async t => {
+  const page = await setup(t, story(19), ai);
+  await page.evaluate(() => {
+    const request = window.GM_xmlhttpRequest;
+    window.GM_xmlhttpRequest = options => {
+      window.reply = null;
+      if (calls.length < 2) {
+        const rows = JSON.parse(JSON.parse(options.data).messages[1].content);
+        const content = JSON.stringify(rows.slice(2).map(({id,text}) => ({id,text:'test-model '+text})));
+        window.reply = JSON.stringify({choices:[{message:{content}}]});
+      }
+      return request(options);
+    };
+  });
+  await toggle(page);
+  await count(page,19);
+  const log = await requests(page);
+  assert.deepEqual(log.map(call => call.items.length), [15,4,2,2]);
+  assert.deepEqual(log[2].items, ['Story number 1','Story number 2']);
+  assert.deepEqual(log[3].items, ['Story number 16','Story number 17']);
+});
+
+test('a second omission stops automatic retries and manual retry keeps successful results', async t => {
+  const page = await setup(t, story(4), ai);
+  await page.evaluate(() => {
+    const request = window.GM_xmlhttpRequest;
+    window.GM_xmlhttpRequest = options => {
+      const content = ['[]', '{"id":2,"text":"Second result"}'][calls.length];
+      window.reply = content ? JSON.stringify({choices:[{message:{content}}]}) : null;
+      return request(options);
+    };
+  });
+  await toggle(page);
+  await page.locator('.trigger').click();
+  await page.locator('.failure').waitFor();
+  await page.waitForTimeout(420);
+  assert.deepEqual((await requests(page)).map(c => c.items.length), [4,4]);
+  assert.deepEqual(await page.locator(output).allTextContents(), ['Second result']);
+  await page.locator('.failure').click();
+  await count(page,4);
+  const log = await requests(page);
+  assert.equal(log.length,3);
+  assert.deepEqual(log[2].items, ['Story number 1','Story number 3','Story number 4']);
+});
+
+test('Google retries empty segments together if the separators are intact', async t => {
+  const page = await setup(t, story(4));
+  await page.evaluate(() => {
+    const request = window.GM_xmlhttpRequest;
+    window.GM_xmlhttpRequest = options => {
+      window.reply = calls.length ? null : JSON.stringify([[['First⟦P1⟧⟦P2⟧⟦P3⟧Fourth']]]);
+      return request(options);
+    };
+  });
+  await toggle(page);
+  await count(page,4);
+  const log = await requests(page);
+  assert.equal(log.length,2);
+  assert.deepEqual(log[1].items, ['Story number 2','Story number 3']);
+  assert.deepEqual(await page.locator(output).allTextContents(), ['First','zh-CN Story number 2','zh-CN Story number 3','Fourth']);
 });
 
 test('Google never shifts translations after a broken paragraph separator', async t => {
@@ -653,7 +739,7 @@ test('rate limit pauses all pending batches without per-paragraph fallbacks', as
   assert.ok((await requests(page)).every(c => c.items.length <= 15));
 });
 
-test('fast scroll prioritizes the new viewport and discards distant queued work', async t => {
+test('scrolling preserves queue order and still loads distant content on demand', async t => {
   const page = await setup(t, '<style>p{height:90px;margin:0}</style>'+story(100), ai);
   await page.evaluate(()=>window.delay=460);
   await toggle(page);
@@ -661,8 +747,9 @@ test('fast scroll prioritizes the new viewport and discards distant queued work'
   await page.evaluate(()=>scrollTo(0, 90*70));
   await page.waitForFunction(()=>calls.length>=2);
   const log = await requests(page);
-  assert.ok(log[0].items.length <= 15);
-  assert.ok(log[1].items[0].match(/number 7[01]$/));
+  assert.deepEqual(log[0].items, Array.from({length:15}, (_, i) => 'Story number '+(i+1)));
+  assert.equal(log[1].items[0],'Story number 16');
+  assert.ok(log[1].items.includes('Story number 71'));
   assert.ok(!log.flatMap(c=>c.items).includes('Story number 50'));
   await toggle(page);
   await page.waitForTimeout(650);
@@ -707,7 +794,7 @@ test('truncated JSON lines and corrupted placeholders preserve good IDs and retr
   await toggle(page);
   await count(page,3);
   assert.deepEqual((await requests(page)).map(c=>c.items),[
-    ['Keep ⟦1⟧','Second item','Third item'],['Keep ⟦1⟧'],['Third item'],
+    ['Keep ⟦1⟧','Second item','Third item'],['Keep ⟦1⟧','Third item'],
   ]);
   assert.deepEqual(await page.locator(output).allTextContents(),['test-model Keep value','Good','test-model Third item']);
 });

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         对读 · 网页双语翻译
 // @namespace    urn:duidu:userscript
-// @version      0.4.1
+// @version      0.4.2
 // @description  只翻译网页正文，支持 Google 和 OpenAI 兼容接口。Alt+S 切换正文翻译，Alt+Q 切换当前段落。
 // @homepageURL  https://github.com/xq-meng/immersive-translate.js
 // @updateURL    https://raw.githubusercontent.com/xq-meng/immersive-translate.js/main/duidu.user.js
@@ -468,9 +468,8 @@
   // Deduplicate before packing, then schedule network requests rather than individual
   // DOM nodes. A slot only takes ownership of paragraphs when it is ready to send.
   class BatchQueue {
-    constructor(reading) {
-      this.reading = reading;
-      this.signal = reading.controller.signal;
+    constructor(signal) {
+      this.signal = signal;
       this.lang = target;
       this.config = activeApi();
       this.service = JSON.stringify([this.config && endpoint(this.config.base), this.config?.model]);
@@ -481,13 +480,13 @@
       this.first = true;
     }
 
-    async translate(text, consumer) {
+    async translate(text, needed) {
       const key = JSON.stringify([this.service, this.lang, text]);
       if (cache.has(key)) return cache.get(key);
       const values = [];
       for (const chunk of chunks(text)) {
         this.signal.throwIfAborted();
-        values.push(await this.enqueue(chunk, consumer));
+        values.push(await this.enqueue(chunk, needed));
       }
       this.signal.throwIfAborted();
       const value = values.join(this.lang.startsWith('zh') || this.lang === 'ja' ? '' : ' ');
@@ -496,7 +495,7 @@
       return value;
     }
 
-    enqueue(text, consumer) {
+    enqueue(text, needed) {
       let task = this.pending.get(text);
       if (!task) {
         task = {text, consumers:[], single:!this.config && marker.test(text)};
@@ -505,7 +504,7 @@
         this.waiting.add(task);
         this.schedule();
       }
-      task.consumers.push(consumer);
+      task.consumers.push(needed);
       return task.promise;
     }
 
@@ -542,40 +541,19 @@
     }
 
     pick() {
-      const height = window.innerHeight;
-      const candidates = [];
-      const positions = new Map();
-      // Read each block's geometry once. Defer text extraction and scope validation
-      // until a paragraph is actually about to enter this request.
-      for (const task of this.waiting) {
-        let priority = Infinity;
-        for (const {el} of task.consumers) {
-          if (this.reading.manual.has(el)) { priority = -1; break; }
-          if (!this.reading.near.has(el)) continue;
-          if (!positions.has(el)) {
-            const {top, bottom} = el.getBoundingClientRect();
-            positions.set(el, bottom < 0 ? height * 4 - bottom : Math.max(0, top));
-          }
-          priority = Math.min(priority, positions.get(el));
-        }
-        if (!Number.isFinite(priority)) {
-          this.settle(task, null, new DOMException('段落已改变', 'AbortError'));
-          continue;
-        }
-        candidates.push({task, priority});
-      }
-      candidates.sort((a,b) => a.priority - b.priority);
+      // Visibility controls admission only. Once queued, keep insertion order across scrolls.
       const limit = this.config ? 3000 : 1800;
-      const short = candidates.length <= 15 && candidates.reduce((n, c) => n + c.task.text.length + (this.config ? 0 : 8), 0) <= limit;
-      const budget = this.first && !short ? 1000 : limit;
+      const cost = task => task.text.length + (this.config ? 0 : 8);
+      const longPage = this.first && (this.waiting.size > 15 ||
+        [...this.waiting].reduce((sum, task) => sum + cost(task), 0) > limit);
+      const budget = longPage ? 1000 : limit;
       const batch = [];
       const validity = new Map();
       let size = 0;
-      for (const {task} of candidates) {
-        const cost = task.text.length + (this.config ? 0 : 8);
-        if (batch.length && (task.single || size + cost > budget)) break;
-        const valid = task.consumers.some(({el, needed}) => {
-          if (!validity.has(needed)) validity.set(needed, this.reading.wanted(el) && needed());
+      for (const task of this.waiting) {
+        if (batch.length && (task.retryGroup !== batch[0].retryGroup || task.single || size + cost(task) > budget)) break;
+        const valid = task.consumers.some(needed => {
+          if (!validity.has(needed)) validity.set(needed, needed());
           return validity.get(needed);
         });
         if (!valid) {
@@ -584,7 +562,7 @@
         }
         this.waiting.delete(task);
         batch.push(task);
-        size += cost;
+        size += cost(task);
         if (task.single || noBatch.has(this.service) || batch.length === 15) break;
       }
       return batch;
@@ -592,11 +570,6 @@
 
     async send(tasks) {
       const {config, lang, signal} = this;
-      if (tasks.length === 1) {
-        const value = await request(tasks[0].text, lang, signal, config);
-        this.settle(tasks[0], value);
-        return;
-      }
       const accept = (id, value) => {
         if (signal.aborted || !Number.isInteger(id) || id < 1 || id > tasks.length) return;
         const task = tasks[id - 1];
@@ -606,6 +579,11 @@
         task.done = true;
         this.settle(task, value.trim());
       };
+      if (tasks.length === 1) {
+        accept(1, await request(tasks[0].text, lang, signal, config));
+        if (!tasks[0].done && !signal.aborted) throw new TranslationError('译文中的占位符不匹配');
+        return;
+      }
       if (config) {
         const input = JSON.stringify(tasks.map(({text},i) => ({id:i+1, text})));
         const onLine = line => {
@@ -629,14 +607,21 @@
       } else {
         const input = tasks.map(({text}, i) => i ? '\n⟦P' + i + '⟧\n' + text : text).join('');
         const result = await request(input, lang, signal, config, {batch:true});
-        googleResults(result, tasks.length).forEach((text,i) => accept(i+1, text));
+        const items = googleResults(result, tasks.length);
+        // Broken Google separators make every paragraph boundary ambiguous.
+        if (!items.length) noBatch.add(this.service);
+        items.forEach((text,i) => accept(i+1, text));
       }
       if (signal.aborted) return;
-      // A malformed batch can never shift translations. Retry missing IDs only, once.
-      if (tasks.every(t => !t.done)) noBatch.add(this.service);
+      // Keep omissions from this response together and out of unrelated batches.
+      const retryGroup = Symbol();
       for (const task of tasks) {
         if (task.done) continue;
-        task.single = true;
+        if (task.retryGroup) {
+          this.settle(task, null, new TranslationError('补译后仍未收到有效译文'));
+          continue;
+        }
+        task.retryGroup = retryGroup;
         this.waiting.add(task);
       }
     }
@@ -691,7 +676,7 @@
       this.manual = new Set();
       this.exceptions = new Set();
       this.records = new Map();
-      this.batches = new BatchQueue(this);
+      this.batches = new BatchQueue(this.controller.signal);
       this.dirty = new Set();
       this.roots = new Set();
       this.viewport = new IntersectionObserver(entries => {
@@ -821,7 +806,7 @@
       const stillNeeded = () => current() && unchanged(parts, readBlock(el, this.manual.has(el)));
       try {
         const values = await Promise.all(parts.map(part =>
-          this.batches.translate(part.text, { el, needed: stillNeeded })));
+          this.batches.translate(part.text, stillNeeded)));
         if (!current()) return;
         if (!unchanged(parts, readBlock(el, this.manual.has(el)))) return this.refresh(el);
         parts.forEach((part, i) => {
