@@ -2,7 +2,7 @@
 
 一个独立的 [Tampermonkey](https://www.tampermonkey.net/) 用户脚本，在网页正文下方逐段显示译文。默认使用免密钥的 Google 翻译，目标语言为简体中文。也可以接入自己的 OpenAI 兼容服务。
 
-**[安装沉浸式翻译](https://raw.githubusercontent.com/xq-meng/immersive-translate.js/main/immersive-translate.user.js)** · [查看源码](./immersive-translate.user.js) · [设置页预览](./api-settings.png)
+**[安装沉浸式翻译](https://raw.githubusercontent.com/xq-meng/immersive-translate.js/main/immersive-translate.user.js)** · [查看源码](./src/main.js) · [开发指南](./CONTRIBUTING.md) · [设置页预览](./api-settings.png)
 
 **v0.11.0 起默认自动翻译，跳过简体中文、繁体中文和没有语言标记的页面。** 安装或升级后，脚本会自动把视口附近待翻译的正文和评论发送给已选服务。使用按量付费的 API 可能产生费用。可在「打开设置」→「自动翻译」中关闭「默认翻译」，或添加不翻译的语言和网站。
 
@@ -29,7 +29,7 @@
 
 安装后，Tampermonkey 会按你的更新设置检查 GitHub 上的版本。手动复制且没有更新地址的旧版，可以在原脚本编辑器中粘贴新版源码并保存。
 
-维护脚本时，保留现有文件名和 `@namespace`，递增 `immersive-translate.user.js` 中的 `@version` 后推送到 `main`。安装和更新使用同一个链接，详见 [Tampermonkey 更新说明](https://www.tampermonkey.net/documentation.php?locale=zh_CN&q=update_url)。
+从 v0.16.0 起，源码按功能放在 [src](./src) 中，安装和更新仍使用同一个 [油猴脚本](./immersive-translate.user.js)。日常使用无需安装开发工具。维护和发布步骤见 [开发指南](./CONTRIBUTING.md)。
 
 ## 自动翻译
 
@@ -135,6 +135,8 @@
 
 ## 验证
 
+v0.16.0 将正文识别、翻译服务、批次调度和设置页拆成独立模块。用下方离线基准对比 v0.15.0 和 v0.16.0，两版均用 10 次模拟请求完成 100 段翻译，批次大小一致，译文与原段落一一对应。
+
 v0.15.0 用同一份 [OpenReview 首页](https://openreview.net/) All Venues 快照对比两种默认设置。将全部 867 个条目放入预读范围后，从 8 个字符改为 2 个单词，待译条目从 207 个减少到 98 个。计入标题并去重后，模拟批量请求从 14 次减少到 7 次。
 
 v0.14.0 使用 [OpenReview 首页](https://openreview.net/) 的 All Venues 列表快照和模拟接口测试最短段落长度。将全部 867 个条目放入预读范围后，待译条目从 863 个减少到 207 个。计入列表标题并对重复文本去重后，批量请求从 57 次减少到 14 次。实际请求次数随网页内容和滚动范围变化。
@@ -161,13 +163,13 @@ v0.4.1 使用 Reddit 长帖的本地页面快照和模拟翻译接口验证，�
 
 v0.4.0 在 Helium（Chromium 159）与 Tampermonkey 5.5.1 的独立环境中测试了真实 Google 翻译和本地模拟的 Chat Completions 流式接口。[浏览器回归测试](./tests/browser.mjs) 覆盖正文识别、批次边界、请求去重、流式返回、乱序与缺段、限流、滚动和取消等场景。
 
-如需运行测试，在项目根目录执行以下命令。日常使用无需安装 Node.js 或 Playwright。
+如需在本地复测，请在项目根目录执行以下命令。
 
 ```sh
-npm install --no-save --no-package-lock playwright-core@1.66.1
+npm ci
 npx playwright-core install chromium
-node --test tests/browser.mjs
-node tests/benchmark.mjs
+npm test
+npm run benchmark
 ```
 
 已安装 Chromium 系浏览器时，可跳过浏览器下载，并将环境变量 `BROWSER_PATH` 设为浏览器可执行文件的完整路径。

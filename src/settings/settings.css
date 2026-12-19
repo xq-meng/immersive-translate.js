@@ -1,0 +1,110 @@
+:root {
+  color-scheme:light dark;
+  --bg:#f5f7f8; --paper:#fff; --ink:#18292d; --soft:#596e75; --border:#dce4e5;
+  --wash:#f1f5f5; --green:#087563; --tint:#e6f5f0; --error:#ad3b29;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg:#101719; --paper:#182225; --ink:#f0f6f6; --soft:#a6babf; --border:#304247;
+    --wash:#223134; --green:#76dbc3; --tint:#1a3c35; --error:#ffa392;
+  }
+}
+* {box-sizing:border-box}
+[hidden], .feedback:empty {display:none!important}
+body {margin:0; padding:0; background:var(--bg); color:var(--ink)}
+.ui {font:15px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;
+  text-align:left; direction:ltr; color:var(--ink); letter-spacing:normal; min-height:100dvh}
+h1,h2,p {margin:0}
+.wrap {width:min(980px, calc(100% - 64px));margin:auto}
+header {background:var(--paper); border-bottom:1px solid var(--border)}
+header .wrap, .row, .brand, .buttons, .keys {display:flex; align-items:center; gap:12px}
+header .wrap, .row {justify-content:space-between}
+header .wrap {min-height:72px}
+.brand {font-size:18px; font-weight:680; gap:10px}
+.mark {display:grid; place-items:center; width:36px; height:36px; border-radius:11px; background:#087563; color:white}
+.brand small {font:500 14px/1.2 system-ui; color:var(--soft); padding-left:3px}
+h1 {font-size:27px;line-height:1.3;font-weight:700}
+.heading {margin:30px 0 20px}
+.edit {margin-left:auto}
+.columns {display:grid;grid-template-columns:minmax(0,1.9fr) minmax(300px,1fr); gap:22px; padding-bottom:42px}
+.stack {display:grid; gap:20px; align-content:start; min-width:0}
+section {padding:24px 26px; border-radius:16px; background:var(--paper); border:1px solid var(--border);
+  box-shadow:0 2px 5px #18292d04; min-width:0}
+h2 {display:flex;align-items:center;gap:10px; font-size:17px; line-height:1.4; font-weight:650; margin-bottom:20px}
+h2 svg {color:var(--green)}
+button,input,select {font:inherit; color:inherit; margin:0; min-width:0}
+select,button,.switch {cursor:pointer}
+button {border:0;background:none;padding:0;font-weight:550;font-size:14px;border-radius:9px}
+button:disabled,input:disabled {opacity:.55;cursor:default}
+button:hover:not(:disabled) {filter:brightness(1.1)}
+:focus-visible {outline:3px solid #19ad9380; outline-offset:3px}
+.close {display:flex; align-items:center; gap:7px; padding:8px 12px; color:var(--soft)}
+.close:hover {background:var(--wash); color:var(--ink)}
+.choices {display:flex;background:var(--wash);border-radius:11px; padding:4px; gap:4px}
+.choices button {flex:1;padding:8px 12px;min-height:36px; color:var(--soft);white-space:nowrap}
+.choices button:hover {color:var(--green)}
+.choices button[aria-pressed=true] {color:var(--green);background:var(--paper);font-weight:650;box-shadow:0 1px 4px #142e3021}
+.engines button {font-size:15px}
+.notice,.feedback,.status,.keyState {font-size:13px;color:var(--soft);overflow-wrap:anywhere}
+.notice,.feedback {margin-top:14px}
+.feedback,.link {color:var(--green)}
+.error,.failure {color:var(--error)}
+.failure {margin-top:9px;text-align:left;line-height:1.6}
+.editor label {display:block;font-weight:550;font-size:14px;margin:16px 0 0}
+.field,select {background:var(--paper);border:1px solid var(--border);border-radius:9px;padding:9px 12px}
+.field {display:block;margin-top:6px;width:100%;font:14px/1.6 ui-monospace,monospace}
+.field::placeholder {color:var(--soft)}
+.keyline {margin-top:17px;flex-wrap:wrap;font-size:14px;font-weight:550}
+.keyState {margin-right:auto;font-weight:400;background:var(--wash);border-radius:6px;padding:2px 8px}
+.buttons {margin-top:18px;justify-content:flex-end;flex-wrap:wrap}
+.buttons button {padding:9px 18px;background:var(--wash)}
+.buttons .save {background:#087563;color:#fff}
+.row + .row {margin-top:16px}
+select {width:172px;font-size:14px}
+.minimum {display:flex;align-items:center;gap:10px;color:var(--soft);font-size:14px}
+.minimum .field {width:90px;margin:0;color:var(--ink);font-family:inherit}
+.sample {padding:16px 18px; border-radius:10px; margin-top:20px; border:1px solid var(--border); overflow-wrap:anywhere}
+.sample p {color:var(--soft);font-size:15px}
+.sample span {margin-top:10px}
+.origin {font-weight:550;overflow-wrap:anywhere;margin-bottom:16px}
+.switch {appearance:none;width:38px;min-width:38px;height:22px;border-radius:16px;background:#8c9ea3;padding:3px}
+.switch::after {content:"";display:block;width:16px;height:16px;border-radius:50%;background:white}
+.switch:checked {background:#087563}
+.switch:checked::after {transform:translateX(16px)}
+.exclude {margin-top:18px;border-top:1px solid var(--border);padding-top:15px}
+.chips {display:flex;gap:7px;flex-wrap:wrap;margin:10px 0}
+.chips button {display:flex;align-items:center;gap:5px;padding:5px 9px;background:var(--tint);color:var(--green);
+  font-size:13px;max-width:100%;overflow-wrap:anywhere;text-align:left}
+.chips svg {flex-shrink:0}
+.chips button:hover {box-shadow:inset 0 0 0 1px var(--green)}
+.chips:empty {display:none}
+.addLanguage {display:block;width:100%;margin-top:10px}
+.domainForm {display:flex;gap:8px;margin-top:10px}
+.domainForm .field {flex:1;margin:0;font-family:inherit}
+.domainForm button {padding:8px 16px;background:#087563;color:white}
+.domainError {color:var(--error);font-size:13px;margin-top:8px}
+.domainError:empty {display:none}
+.siteMode {width:140px}
+.status {margin-top:18px;border-top:1px solid var(--border);padding-top:15px}
+.keys {gap:4px}
+kbd {font:500 12px/1.25 system-ui;min-width:25px;text-align:center;padding:4px 6px;
+  background:var(--wash);border:1px solid var(--border);border-bottom-width:2px;border-radius:6px;color:var(--soft)}
+@media(max-width:800px) {
+  .columns {grid-template-columns:1fr; gap:16px}
+  .stack {gap:16px}
+  .wrap {width:min(580px, calc(100% - 32px))}
+  .heading {margin:24px 0 16px}
+  header .wrap {min-height:62px}
+  section {padding:20px}
+}
+@media(max-width:520px) {
+  .brand small {display:none}
+  .close {padding:6px 2px}
+  .choices button {padding:6px 9px}
+  .engines button {font-size:14px}
+  h1 {font-size:23px}
+  .modes {flex-wrap:wrap}
+  select {width:152px;padding-inline:8px}
+  .buttons {gap:8px}
+  .buttons button {padding:9px 12px}
+}
