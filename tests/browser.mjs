@@ -271,6 +271,8 @@ test('progress covers only the current work, restarts on scroll and clears on re
   await page.evaluate(() => window.delay = 450);
   await toggle(page);
   await bar.waitFor();
+  await page.waitForFunction(() => calls.length === 1);
+  assert.match(await bar.getAttribute('aria-valuetext'), /已发送请求，等待响应/);
   assert.equal(await bar.getAttribute('aria-valuemax'), '1');
   assert.equal(await bar.getAttribute('aria-valuenow'), '0');
   await count(page,1);
@@ -767,6 +769,7 @@ test('configure, probe with sample only, save, translate and switch with separat
   assert.equal(call.headers.Authorization, 'Bearer dummy-key');
   assert.equal(call.body.model, 'test-model');
   assert.equal(call.body.stream, false);
+  assert.equal('thinking' in call.body, false);
   assert.equal('response_format' in call.body, false);
   assert.equal(call.body.messages[0].role, 'system');
   assert.match(call.body.messages[0].content, /zh-CN/);
@@ -1252,6 +1255,49 @@ const story = n => '<article>' + Array.from({length:n}, (_,i) => '<p>Story numbe
 const ai = {provider:'openai', api};
 const requests = page => page.evaluate(() => calls);
 
+test('Ark probe, strict batch and single retry all disable thinking for an opaque deployment ID', async t => {
+  const page = await setup(t, story(2));
+  const prefs = await openSettings(page);
+  await button(prefs, 'OpenAI 兼容').click();
+  await enterApi(prefs,{base:'https://ark.cn-beijing.volces.com/api/v3',model:'ep-demo'});
+  await button(prefs, '测试连接').click();
+  await prefs.getByText(/连接成功/).waitFor();
+  assert.equal(await page.locator(progress).count(), 0);
+  await button(prefs, '保存并启用').click();
+  await prefs.getByText(/已保存并启用/).waitFor();
+  await page.evaluate(() => {
+    const request = window.GM_xmlhttpRequest;
+    window.GM_xmlhttpRequest = options => {
+      window.reply = calls.length === 1 ? JSON.stringify({choices:[{message:{content:'{"p1":"First"}'}}]}) : null;
+      return request(options);
+    };
+  });
+  await menuToggle(page);
+  await count(page,2);
+  const log = await requests(page);
+  assert.deepEqual(log.map(c=>c.body.stream),[false,true,false]);
+  assert.ok(log[1].body.response_format.json_schema.strict);
+  assert.deepEqual(log[2].items,['Story number 2']);
+  for (const call of log) {
+    assert.equal(call.url, 'https://ark.cn-beijing.volces.com/api/v3/chat/completions');
+    assert.deepEqual(call.body.thinking,{type:'disabled'});
+  }
+});
+
+test('Doubao model names through a proxy disable thinking without changing unrelated compatible APIs', async t => {
+  for (const [model, base, disabled] of [
+    ['doubao-seed-1-6',api.base,true],
+    ['volcengine/doubao-seed-2-0',api.base,true],
+    ['test-model','https://ark.cn-beijing.volces.com.example.org/v1',false],
+  ]) {
+    const page = await setup(t, story(1), {provider:'openai',api:{model,base}});
+    await toggle(page);
+    await count(page,1);
+    const [call] = await requests(page);
+    assert.deepEqual(call.body.thinking, disabled ? {type:'disabled'} : undefined);
+  }
+});
+
 for (const provider of ['google', 'openai']) {
   test(provider + ' packs a short page into one request and caches per paragraph', async t => {
     const page = await setup(t, story(10), {provider, api});
@@ -1268,6 +1314,36 @@ for (const provider of ['google', 'openai']) {
     assert.deepEqual(log[1].items,['Updated paragraph']);
   });
 }
+
+test('the blue layer tracks dispatched blocks before any response, including shared requests', async t => {
+  const page = await setup(t, story(32).replace('</article>', '<p>Story number 1</p></article>'), ai);
+  await page.emulateMedia({reducedMotion:'reduce'});
+  await page.evaluate(() => {
+    const attach = Element.prototype.attachShadow;
+    Element.prototype.attachShadow = function(options) {
+      const root = attach.call(this, options);
+      if (this.dataset.duiduUi === 'progress') window.barLayers = root.children;
+      return root;
+    };
+    window.GM_xmlhttpRequest = options => {
+      calls.push(JSON.parse(options.data));
+      return {abort() { options.onabort(); }};
+    };
+  });
+  await toggle(page);
+  await page.waitForFunction(() => calls.length === 2);
+  const bar = page.locator(progress);
+  assert.equal(await bar.getAttribute('aria-valuemax'), '33');
+  assert.equal(await bar.getAttribute('aria-valuenow'), '0');
+  assert.match(await bar.getAttribute('aria-valuetext'), /已发送请求，等待响应.*处理中 31 段/);
+  const [sentWidth, doneWidth] = await page.evaluate(() =>
+    [...barLayers].map(el => el.getBoundingClientRect().width / innerWidth));
+  assert.ok(Math.abs(sentWidth - 31 / 33) < 0.001);
+  assert.equal(doneWidth, 0);
+  assert.equal(await page.locator(output).count(), 0);
+  await toggle(page);
+  assert.equal(await bar.count(), 0);
+});
 
 test('strict schema streams complete fields across split UTF-8, escapes, and out-of-order keys', async t => {
   const page = await setup(t, story(3), ai);
@@ -1293,6 +1369,9 @@ test('strict schema streams complete fields across split UTF-8, escapes, and out
   });
   await toggle(page);
   await page.waitForFunction(() => !!window.emit);
+  const bar = page.locator(progress);
+  assert.equal(await bar.getAttribute('aria-valuenow'), '0');
+  assert.match(await bar.getAttribute('aria-valuetext'), /已发送请求，等待响应.*处理中 3 段/);
   const second = '第二段 "} , \\"p1\\":\\"fake\\" { 😄\n\\';
   await page.evaluate(second => {
     const prefix = '{\n "p2" : ' + JSON.stringify(second).slice(0,-1);
@@ -1300,12 +1379,14 @@ test('strict schema streams complete fields across split UTF-8, escapes, and out
   }, second);
   await page.waitForTimeout(60);
   assert.equal(await page.locator(output).count(), 0);
+  assert.match(await bar.getAttribute('aria-valuetext'), /正在接收译文.*已译 0 \/ 3 段/);
+  assert.equal(await bar.getAttribute('aria-valuenow'), '0');
   await page.evaluate(() => emit('"'));
   await count(page,1);
   assert.equal(await page.locator('p').nth(1).locator(output).textContent(),second);
-  const bar = page.locator(progress);
   assert.equal(await bar.getAttribute('aria-valuemax'), '3');
   assert.equal(await bar.getAttribute('aria-valuenow'), '1');
+  assert.match(await bar.getAttribute('aria-valuetext'), /处理中 2 段/);
   assert.deepEqual(await bar.boundingBox(), {x:0,y:0,width:1024,height:4});
   assert.equal(await bar.evaluate(el => getComputedStyle(el).pointerEvents), 'none');
   await page.evaluate(() => {
