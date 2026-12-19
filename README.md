@@ -29,7 +29,7 @@
 
 安装后，Tampermonkey 会按你的更新设置检查 GitHub 上的版本。手动复制且没有更新地址的旧版，可以在原脚本编辑器中粘贴新版源码并保存。
 
-从 v0.16.0 起，源码按功能放在 [src](./src) 中，安装和更新仍使用同一个 [油猴脚本](./immersive-translate.user.js)。日常使用无需安装开发工具。维护和发布步骤见 [开发指南](./CONTRIBUTING.md)。
+源码按功能放在 [src](./src) 中。推送到 `main` 后，[GitHub Actions](https://github.com/xq-meng/immersive-translate.js/actions/workflows/userscript.yml) 会自动构建并测试，全部通过后更新 [油猴安装文件](./immersive-translate.user.js)。安装和更新地址保持不变。维护和发布步骤见 [开发指南](./CONTRIBUTING.md)。
 
 ## 自动翻译
 
@@ -167,6 +167,7 @@ v0.4.0 在 Helium（Chromium 159）与 Tampermonkey 5.5.1 的独立环境中测�
 
 ```sh
 npm ci
+npm run build
 npx playwright-core install chromium
 npm test
 npm run benchmark

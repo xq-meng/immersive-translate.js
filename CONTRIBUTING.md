@@ -1,10 +1,32 @@
 # 开发指南
 
-修改 [src](./src) 中的源码，运行 `npm run build` 生成根目录的 [immersive-translate.user.js](./immersive-translate.user.js)。油猴从 GitHub 直接安装这个文件。手动对它所做的修改会在下次构建时被覆盖。
+日常开发只需修改并提交 [src](./src) 中的源码。推送到 `main` 后，GitHub Actions 会自动构建、测试并更新根目录的 [immersive-translate.user.js](./immersive-translate.user.js)。请将生成文件留给工作流提交，避免未经测试的改动直接进入油猴安装链接。
+
+## 自动构建与发布
+
+[查看运行记录](https://github.com/xq-meng/immersive-translate.js/actions/workflows/userscript.yml) · [查看工作流](./.github/workflows/userscript.yml)
+
+| 触发方式 | 构建和测试 | 更新安装文件 |
+| --- | --- | --- |
+| 向 `main` 提交或更新拉取请求 | 自动运行 | 仅提供测试通过的构建产物供下载 |
+| 推送或合并到 `main` | 自动运行 | 全部通过后，机器人仅提交有变化的安装文件 |
+| 在 Actions 页面选择 Run workflow | 手动运行 | 仅选择 `main` 时可以写回 |
+
+工作流先运行 `npm ci`、`npm run build` 和 `npm test`，同时覆盖构建一致性、单元测试和 Chromium 浏览器测试。发布任务直接使用通过测试的文件。测试失败时保留上一次的安装文件。若 `main` 在测试期间有了新提交，旧任务会跳过发布，由新任务处理。
+
+**发布新版时**，在 [src/userscript.meta](./src/userscript.meta) 递增 `@version`，保留文件名、`@namespace` 和更新地址。工作流按源码中的版本号构建。只改代码、沿用原版本号时，安装文件仍会更新，已安装的油猴脚本可能检测不到新版。
+
+```sh
+git add -- src
+git commit -m "更新翻译规则"
+git push origin main
+```
+
+发布成功后，运行 `git pull --ff-only` 同步机器人的提交。若本地构建过脚本，先确认安装文件里没有需要保留的手动改动，再用 `git restore -- immersive-translate.user.js` 清理本地生成结果。需要打版本标签时，选择包含新安装文件的提交。
 
 ## 本地开发
 
-建议使用 Node.js 22 或更高版本和 npm。在仓库根目录运行以下命令。
+本地验证可使用与工作流相同的 Node.js 24 和 npm。在仓库根目录运行以下命令。
 
 ```sh
 npm ci
@@ -64,8 +86,4 @@ npm test
 
 新增规则时可参考 [单元测试](./tests/unit)。涉及网页结构或跨标签页同步时，在 [浏览器测试](./tests/browser.mjs) 中加入能复现问题的精简网页，并同时验证应译和应跳过的内容。
 
-## 发布
-
-1. 递增 [src/userscript.meta](./src/userscript.meta) 的 `@version`，保留脚本文件名、`@namespace` 和更新地址。
-2. 运行 `npm run build` 和 `npm test`。如修改了调度逻辑，可用 `npm run benchmark -- old.user.js immersive-translate.user.js` 对照两个本地版本。
-3. 一并提交源码、测试和生成的 `immersive-translate.user.js`，推送到 `main` 并添加对应的版本标签。检查 [安装链接](https://raw.githubusercontent.com/xq-meng/immersive-translate.js/main/immersive-translate.user.js) 中的版本号。
+如修改了调度逻辑，可用 `npm run benchmark -- old.user.js immersive-translate.user.js` 对照两个本地版本。

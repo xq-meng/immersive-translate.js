@@ -1,0 +1,74 @@
+name: Build and test userscript
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Build and test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: npm run build
+      - name: Install headless Chromium
+        run: npx playwright-core install --with-deps --only-shell chromium
+      - name: Check build and run unit and browser tests
+        run: npm test
+      - name: Save tested userscript
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: userscript
+          path: immersive-translate.user.js
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: Update installation file
+    needs: test
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          persist-credentials: true
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: userscript
+          path: ${{ runner.temp }}/userscript
+      - name: Commit only a changed file from the current main revision
+        shell: bash
+        run: |
+          if [[ "$(git rev-parse HEAD)" != "$GITHUB_SHA" ]]; then
+            echo "main has advanced. Skipping this older build."
+            exit 0
+          fi
+          file=immersive-translate.user.js
+          cp "$RUNNER_TEMP/userscript/$file" "$file"
+          git add -- "$file"
+          if git diff --cached --quiet -- "$file"; then
+            echo "The installation file is already up to date."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "build: update userscript from ${GITHUB_SHA:0:7}" -- "$file"
+          git push origin HEAD:refs/heads/main
