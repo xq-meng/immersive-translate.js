@@ -172,9 +172,106 @@ test('settings preview fits a small screen and changes languages without transla
   assert.deepEqual(await sent(page), []);
 });
 
+for (const provider of ['google','openai']) {
+  test(provider + ' skips short venue labels before batching while keeping exact-length and longer blocks', async t => {
+    const page = await loadPage(t, `<main><section id="all-venues"><h1>All Venues</h1>
+      <ul class="conferences list-inline">
+        <li><h2><a href="/first">ICML</a></h2></li>
+        <li><h2><a href="/second">NeurIPS</a></h2></li>
+        <li><h2><a href="/third">AI - CV 202!</a></h2></li>
+        <li><h2><a href="/fourth">Abstract</a></h2></li>
+      </ul><p>ICML 2026</p><p>Thanks! <code>some_long_code()</code></p>
+      <p>Here is a longer explanation.</p></section></main>`,
+      {provider,api}, 'https://openreview.net/', 'en');
+    await count(page,4);
+    assert.deepEqual(await sent(page), ['All Venues','Abstract','ICML 2026','Here is a longer explanation.']);
+    assert.equal((await requests(page)).length,1);
+    assert.equal(await page.locator(progress).getAttribute('aria-valuemax'), '4');
+    await page.locator('a').first().hover();
+    await page.keyboard.press('Alt+q');
+    await count(page,5);
+    assert.equal((await sent(page)).at(-1),'ICML');
+    await page.locator('a').first().hover();
+    await page.keyboard.press('Alt+q');
+    await count(page,4);
+  });
+}
+
+test('the length setting syncs, persists, refilters without resending and accepts zero', async t => {
+  const page = await setup(t, '<article><p>AI</p><p>Abstract</p><p>Longer introduction</p></article>',ai);
+  await toggle(page);
+  await count(page,2);
+  const prefs = await openSettings(page);
+  const second = await openSettings(page);
+  const length = prefs.getByLabel('最短段落长度');
+  assert.equal(await length.inputValue(),'8');
+  await length.fill('9');
+  await length.press('Enter');
+  await count(page,1);
+  await second.waitForFunction(() => document.querySelector('input[type=number]').value === '9');
+  const saved = await page.evaluate(()=>settings);
+  assert.equal(saved.minParagraphLength,9);
+  assert.deepEqual(await sent(page),['Abstract','Longer introduction']);
+  const newer = await setup(t, '<article><p>Abstract</p><p>New content</p></article>',saved);
+  await toggle(newer);
+  await count(newer,1);
+  assert.deepEqual(await sent(newer),['New content']);
+  for (const value of ['-1','1.5','']) {
+    await length.fill(value);
+    await length.press('Enter');
+    assert.equal(await length.inputValue(),'9');
+  }
+  await length.fill('0');
+  await length.press('Tab');
+  await count(page,3);
+  assert.deepEqual(await sent(page),['Abstract','Longer introduction','AI']);
+  assert.equal(await page.evaluate(()=>settings.minParagraphLength),0);
+});
+
+test('short comments and edited paragraphs follow the limit, manual translation still works', async t => {
+  const page = await setup(t, `<main><article><p>Short</p></article></main>
+    <section id="comments"><div role="comment"><p>Thanks!</p></div></section>`, ai);
+  await toggle(page);
+  await page.waitForTimeout(300);
+  assert.deepEqual(await sent(page),[]);
+  assert.equal(await page.locator(progress).count(),0);
+  await page.locator('#comments p').evaluate(el=>el.textContent='Thanks for sharing!');
+  await count(page,1);
+  await page.locator('#comments p').evaluate(el=>el.textContent='Thanks!');
+  await count(page,0);
+  await page.locator('article p').hover();
+  await page.keyboard.press('Alt+q');
+  await count(page,1);
+  assert.deepEqual(await sent(page),['Thanks for sharing!','Short']);
+});
+
+test('raising the minimum during a batch keeps in-flight long text and discards the short response', async t => {
+  const page = await setup(t,'<article><p>Abstract</p><p>Longer explanation</p></article>',ai);
+  const prefs = await openSettings(page);
+  await page.evaluate(() => {
+    const request = window.GM_xmlhttpRequest;
+    window.GM_xmlhttpRequest = options => {
+      const finish = options.onload;
+      options.onload = response => { window.release = () => finish(response); };
+      return request(options);
+    };
+  });
+  await menuToggle(page);
+  await page.waitForFunction(() => !!window.release);
+  const length = prefs.getByLabel('最短段落长度');
+  await length.fill('10');
+  await length.press('Enter');
+  await page.waitForFunction(() => settings.minParagraphLength === 10);
+  await page.evaluate(() => release());
+  await count(page,1);
+  assert.equal(await page.locator(output).innerText(),'test-model Longer explanation');
+  assert.equal((await requests(page)).length,1);
+  assert.equal(await page.evaluate(() => calls[0].aborted),false);
+});
+
 test('font changes update only translations, sync previews and persist without retranslation', async t => {
   const page = await setup(t, `<style>article{font-family:monospace}span{font-family:Arial!important}</style>
-    <article><h1>Heading</h1><p>Opening paragraph</p></article>`, ai);
+    <article><h1>Headline</h1><p>Opening paragraph</p></article>`, ai);
   await toggle(page);
   await count(page,2);
   const prefs = await openSettings(page);
@@ -480,7 +577,7 @@ test('domain exclusions save only the hostname, sync across settings and take pr
   assert.equal(await button(prefs,'添加本站').isVisible(),false);
   await button(prefs,'OpenAI 兼容').click();
   await prefs.getByLabel('本站翻译方式').selectOption('on');
-  await page.locator('article p').evaluate(el => el.textContent = 'New text');
+  await page.locator('article p').evaluate(el => el.textContent = 'Revised text');
   await page.waitForTimeout(350);
   assert.deepEqual(await sent(page), ['Example article']);
   await button(other,'移除example.test').click();
@@ -748,7 +845,7 @@ async function enterApi(page, config = api) {
 }
 
 test('configure, probe with sample only, save, translate and switch with separate caches', async t => {
-  const page = await setup(t, '<p>Run <code>example()</code> here.</p>');
+  const page = await setup(t, '<p>Run <code>example()</code> locally.</p>');
   const prefs = await openSettings(page);
   await button(prefs, 'OpenAI 兼容').click();
   await enterApi(prefs);
@@ -760,7 +857,7 @@ test('configure, probe with sample only, save, translate and switch with separat
   await button(prefs, '保存并启用').click();
   await menuToggle(page);
   await count(page, 1);
-  assert.equal(await page.locator(output).innerText(), 'test-model Run example() here.');
+  assert.equal(await page.locator(output).innerText(), 'test-model Run example() locally.');
   const call = await page.evaluate(() => calls[1]);
   assert.equal(call.url, 'https://translate.test/v1/chat/completions');
   assert.equal(call.method, 'POST');
@@ -773,13 +870,13 @@ test('configure, probe with sample only, save, translate and switch with separat
   assert.equal('response_format' in call.body, false);
   assert.equal(call.body.messages[0].role, 'system');
   assert.match(call.body.messages[0].content, /zh-CN/);
-  assert.deepEqual(call.body.messages[1], { role: 'user', content: 'Run ⟦1⟧ here.' });
+  assert.deepEqual(call.body.messages[1], { role: 'user', content: 'Run ⟦1⟧ locally.' });
   assert.ok(!JSON.stringify(call.body).includes(api.key));
   assert.ok(!(await prefs.locator('.ui').innerHTML()).includes(api.key));
   assert.deepEqual(await page.evaluate(() => settings), { defaultTranslate:false, provider:'openai', api });
   await button(prefs, 'Google 翻译').click();
   await count(page, 1);
-  assert.equal(await page.locator(output).innerText(), 'zh-CN Run example() here.');
+  assert.equal(await page.locator(output).innerText(), 'zh-CN Run example() locally.');
   assert.equal(await page.evaluate(() => calls[2].headers.Authorization), undefined);
   await button(prefs, 'OpenAI 兼容').click();
   await page.locator(output).filter({hasText:'test-model'}).waitFor();
@@ -900,7 +997,7 @@ test('only the article and title reach the service, including on automatic API t
       </article>
       <div role="complementary"><p>More articles</p></div>
     </main>
-    <footer><p>Footer text</p></footer>`, {provider:'openai', api, [site]:true});
+    <footer><p>Footer text</p></footer>`, {provider:'openai', api, [site]:true, minParagraphLength:0});
   await count(page, 4);
   await page.waitForTimeout(500);
   assert.deepEqual((await sent(page)).sort(), ['Article title','Details','First paragraph','Useful list item']);
@@ -957,7 +1054,7 @@ test('generic comment fields, semantic markup and nested replies work outside th
     <aside><div class="comment-text">Sidebar thread</div></aside>
     <div class="related-comments"><div class="comment-body">A teaser from another discussion</div></div>
     <section aria-label="相关推荐"><div data-comment-id="2">Another recommended post</div></section>
-    <section class="recommendations"><div role="comment"><p>Other post</p></div></section>`, ai);
+    <section class="recommendations"><div role="comment"><p>Other post</p></div></section>`, {...ai,minParagraphLength:0});
   await toggle(page);
   await count(page,7);
   assert.deepEqual((await sent(page)).sort(), ['Original article','First observation','Nested thought',
@@ -997,7 +1094,7 @@ test('discussion filters exclude controls, metadata, drafts and code while keepi
           <button>Reply now</button><span class="score">Seven votes</span>
         </div>
       </li></ol></details>
-    </div>`);
+    </div>`, {minParagraphLength:0});
   await toggle(page);
   await count(page,2);
   await page.waitForTimeout(300);
@@ -1028,7 +1125,7 @@ test('generic discussions support late loading, expansion, editing and removal',
 test('repeated anonymous replies become eligible together and inline edits are retranslated', async t => {
   const page = await setup(t,`<article><p>Article</p></article>
     <section aria-label="Discussion"><div><time>Recently</time><p>Anonymous reply</p></div></section>
-    <div class="comments" role="feed"><div role="comment"><span class="comment-copy">Original comment</span></div></div>`);
+    <div class="comments" role="feed"><div role="comment"><span class="comment-copy">Original comment</span></div></div>`, {minParagraphLength:0});
   await toggle(page);
   await count(page,2);
   assert.deepEqual((await sent(page)).sort(), ['Article','Original comment']);
@@ -1148,7 +1245,7 @@ test('Reddit translates expanded and lazy replies without resending earlier comm
       </details>
     </shreddit-comment>
     <shreddit-comment id="far" style="display:block;margin-top:4200px"><div slot="comment"><p>Far away</p></div></shreddit-comment>
-    </shreddit-comment-tree></main>`, ai, redditURL);
+    </shreddit-comment-tree></main>`, {...ai,minParagraphLength:0}, redditURL);
   await toggle(page);
   await count(page,1);
   await page.waitForTimeout(300);
@@ -1676,7 +1773,7 @@ test('batch sizes, concurrent requests and first-screen budget stay bounded', as
 });
 
 test('truncated JSON and corrupted placeholders preserve complete fields and retry only damaged ones', async t => {
-  const page = await setup(t, '<article><p>Keep <code>value</code></p><p>Second item</p><p>Third item</p></article>',ai);
+  const page = await setup(t, '<article><p>Keep <code>value</code></p><p>Second item</p><p>Third item</p></article>',{...ai,minParagraphLength:0});
   await page.evaluate(() => {
     const request = window.GM_xmlhttpRequest;
     window.GM_xmlhttpRequest = options => {

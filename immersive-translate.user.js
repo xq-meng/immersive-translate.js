@@ -2,7 +2,7 @@
 // @name         沉浸式翻译
 // @name:en      Immersive Translate
 // @namespace    urn:duidu:userscript
-// @version      0.13.0
+// @version      0.14.0
 // @description  自动翻译网页正文和评论，默认跳过简繁中文和未标注语言的页面。支持 Google 和 OpenAI 兼容接口。Alt+S 切换正文翻译，Alt+Q 切换当前段落。
 // @homepageURL  https://github.com/xq-meng/immersive-translate.js
 // @updateURL    https://raw.githubusercontent.com/xq-meng/immersive-translate.js/main/immersive-translate.user.js
@@ -62,6 +62,9 @@
   let style = GM_getValue('style', 'line');
   let font = GM_getValue('font', 'inherit');
   if (!Object.hasOwn(fonts, font)) font = 'inherit';
+  const validLength = value => Number.isSafeInteger(value) && value >= 0;
+  const savedLength = GM_getValue('minParagraphLength', null);
+  let minParagraphLength = validLength(savedLength) ? savedLength : 8;
   let siteAuto = GM_getValue(siteKey(), null);
   let defaultTranslate = GM_getValue('defaultTranslate', true);
   const initialExclusions = ['zh-CN', 'zh-TW'];
@@ -359,9 +362,14 @@
     return ['nb','nn'].includes(language) ? 'no' : language;
   }
 
-  function needsTranslation(text) {
+  function needsTranslation(text, manual = false) {
     const letters = text.match(/\p{L}/gu)?.length || 0;
     if (letters < 2 || /^(?:https?:\/\/|www\.)\S+$/i.test(text)) return false;
+    if (!manual && letters < minParagraphLength) {
+      // Ignore punctuation, spaces and the IDs we inserted for code and formulas.
+      const numbers = text.replace(/⟦\d+⟧/g, '').match(/\p{N}/gu)?.length || 0;
+      if (letters + numbers < minParagraphLength) return false;
+    }
     if (target.startsWith('zh') && !/[\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u.test(text)) {
       const han = text.match(/\p{Script=Han}/gu)?.length || 0;
       if (han && han / letters >= 0.35) return pageLanguage.startsWith('zh-') && pageLanguage !== target;
@@ -402,7 +410,7 @@
       // Avoid file names, badges and navigation links outside article text.
       const label = generic && text.length < 40 && (!hasProse || /^[\w./-]+$/.test(text));
       const control = discussion && /^(?:reply|report|share|like|upvote|downvote|sort by|show more replies|回复|举报|点赞|分享)$/i.test(text);
-      if (!label && !control && (!discussion || hasProse) && needsTranslation(text)) parts.push({ text, end, literals });
+      if (!label && !control && (!discussion || hasProse) && needsTranslation(text, manual)) parts.push({ text, end, literals });
       raw = '';
       literals = [];
       hasProse = false;
@@ -1109,6 +1117,17 @@
       return readBlock(el, manual, !manual && !!discussionRoot(el, this.discussions));
     }
 
+    refilter() {
+      // Preserve translations and pending requests for blocks that still qualify.
+      for (const [el, record] of this.records) {
+        if (!this.near.has(el) && !this.manual.has(el) && record.parts.some(p => !needsTranslation(p.text))) {
+          this.forget(el);
+        }
+      }
+      for (const el of this.near) this.refresh(el);
+      updateUI();
+    }
+
     async run(record) {
       record.stage = '';
       this.work.add(record);
@@ -1416,6 +1435,8 @@
     .buttons .save {background:#087563;color:#fff}
     .row + .row {margin-top:16px}
     select {width:172px;font-size:14px}
+    .minimum {display:flex;align-items:center;gap:10px;color:var(--soft);font-size:14px}
+    .minimum .field {width:90px;margin:0;color:var(--ink);font-family:inherit}
     .sample {padding:16px 18px; border-radius:10px; margin-top:20px; border:1px solid var(--border); overflow-wrap:anywhere}
     .sample p {color:var(--soft);font-size:15px}
     .sample span {margin-top:10px}
@@ -1497,7 +1518,7 @@
       if (!ready) return;
       if (resetService) { savedApi = GM_getValue('api', null); revision++; }
       send('preferences', {
-        style, font, target, siteAuto, defaultTranslate, pageLanguage, excludedLanguages:[...excludedLanguages],
+        style, font, target, minParagraphLength, siteAuto, defaultTranslate, pageLanguage, excludedLanguages:[...excludedLanguages],
         excludedDomains:[...excludedDomains], blockedBy:blockedBy(),
         resetService, force, revision, enabled:!!activeApi() && !!savedApi,
         saved:savedApi && {base:savedApi.base, model:savedApi.model, hasKey:!!savedApi.key},
@@ -1566,6 +1587,10 @@
         target = data;
         GM_setValue('target', target);
         restartReading();
+      } else if (type === 'minParagraphLength' && validLength(data)) {
+        minParagraphLength = data;
+        GM_setValue('minParagraphLength', data);
+        if (session?.full) session.refilter();
       } else if (type === 'defaultTranslate' && typeof data === 'boolean') {
         defaultTranslate = data;
         GM_setValue('defaultTranslate', defaultTranslate);
@@ -1704,6 +1729,27 @@
     const modes = make(reading, 'div', 'row modes');
     make(modes, 'span', '', '译文样式');
     const choices = make(modes, 'div', 'choices');
+    const lengthRow = make(reading, 'label', 'row');
+    make(lengthRow, 'span', '', '最短段落长度');
+    const minimum = make(lengthRow, 'span', 'minimum');
+    const lengthInput = make(minimum, 'input', 'field');
+    lengthInput.type = 'number';
+    lengthInput.min = '0';
+    lengthInput.step = '1';
+    lengthInput.required = true;
+    lengthInput.setAttribute('aria-label', '最短段落长度');
+    minimum.append('字符');
+    const lengthHint = make(reading, 'p', 'notice', '只统计文字和数字。填 0 可关闭长度限制，单段翻译不受影响。');
+    lengthHint.id = 'length-hint';
+    lengthInput.setAttribute('aria-describedby', lengthHint.id);
+    lengthInput.onchange = () => {
+      const value = lengthInput.valueAsNumber;
+      if (lengthInput.validity.valid && Number.isSafeInteger(value)) send('minParagraphLength', value);
+      else lengthInput.value = lengthInput.defaultValue;
+    };
+    lengthInput.onkeydown = event => {
+      if (event.key === 'Enter' && !event.isComposing) lengthInput.blur();
+    };
     const sample = make(reading, 'div', 'sample');
     const original = make(sample, 'p');
     const preview = make(sample, 'span');
@@ -1911,6 +1957,8 @@
         }
       } else if (type === 'preferences') {
         ({style, font, target, enabled} = data);
+        lengthInput.defaultValue = data.minParagraphLength;
+        if (doc.activeElement !== lengthInput) lengthInput.value = data.minParagraphLength;
         preferences();
         automationPreferences(data);
         if (data.resetService) {
