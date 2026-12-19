@@ -2,7 +2,7 @@
 // @name         沉浸式翻译
 // @name:en      Immersive Translate
 // @namespace    urn:duidu:userscript
-// @version      0.14.0
+// @version      0.15.0
 // @description  自动翻译网页正文和评论，默认跳过简繁中文和未标注语言的页面。支持 Google 和 OpenAI 兼容接口。Alt+S 切换正文翻译，Alt+Q 切换当前段落。
 // @homepageURL  https://github.com/xq-meng/immersive-translate.js
 // @updateURL    https://raw.githubusercontent.com/xq-meng/immersive-translate.js/main/immersive-translate.user.js
@@ -62,9 +62,11 @@
   let style = GM_getValue('style', 'line');
   let font = GM_getValue('font', 'inherit');
   if (!Object.hasOwn(fonts, font)) font = 'inherit';
-  const validLength = value => Number.isSafeInteger(value) && value >= 0;
-  const savedLength = GM_getValue('minParagraphLength', null);
-  let minParagraphLength = validLength(savedLength) ? savedLength : 8;
+  const validWordCount = value => Number.isSafeInteger(value) && value >= 0;
+  const savedWords = GM_getValue('minParagraphWords', null);
+  // Only the disabled setting has the same meaning in characters and words.
+  let minParagraphWords = validWordCount(savedWords) ? savedWords :
+    GM_getValue('minParagraphLength', null) === 0 ? 0 : 2;
   let siteAuto = GM_getValue(siteKey(), null);
   let defaultTranslate = GM_getValue('defaultTranslate', true);
   const initialExclusions = ['zh-CN', 'zh-TW'];
@@ -362,14 +364,30 @@
     return ['nb','nn'].includes(language) ? 'no' : language;
   }
 
+  let wordSegmenter;
+  function hasEnoughWords(text) {
+    let count = 0;
+    // Stop as soon as the threshold is reached. Numeric labels and literal IDs
+    // contain no letters, so they can't turn a venue name into a phrase.
+    if (typeof Intl.Segmenter === 'function' &&
+        /[\p{sc=Han}\p{sc=Hiragana}\p{sc=Katakana}\p{sc=Thai}\p{sc=Lao}\p{sc=Khmer}\p{sc=Myanmar}]/u.test(text)) {
+      wordSegmenter ??= new Intl.Segmenter(undefined, {granularity:'word'});
+      for (const {segment, isWordLike} of wordSegmenter.segment(text)) {
+        if (isWordLike && /\p{L}/u.test(segment) && ++count >= minParagraphWords) return true;
+      }
+    } else {
+      // Keep dotted acronyms, contractions and hyphenated names together.
+      for (const _ of text.matchAll(/\p{L}[\p{L}\p{M}\p{N}]*(?:['’.\u2010\u2011-][\p{L}\p{M}\p{N}]+)*/gu)) {
+        if (++count >= minParagraphWords) return true;
+      }
+    }
+    return false;
+  }
+
   function needsTranslation(text, manual = false) {
     const letters = text.match(/\p{L}/gu)?.length || 0;
-    if (letters < 2 || /^(?:https?:\/\/|www\.)\S+$/i.test(text)) return false;
-    if (!manual && letters < minParagraphLength) {
-      // Ignore punctuation, spaces and the IDs we inserted for code and formulas.
-      const numbers = text.replace(/⟦\d+⟧/g, '').match(/\p{N}/gu)?.length || 0;
-      if (letters + numbers < minParagraphLength) return false;
-    }
+    if (!letters || /^(?:https?:\/\/|www\.)\S+$/i.test(text)) return false;
+    if (!manual && minParagraphWords > 1 && !hasEnoughWords(text)) return false;
     if (target.startsWith('zh') && !/[\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u.test(text)) {
       const han = text.match(/\p{Script=Han}/gu)?.length || 0;
       if (han && han / letters >= 0.35) return pageLanguage.startsWith('zh-') && pageLanguage !== target;
@@ -1518,7 +1536,7 @@
       if (!ready) return;
       if (resetService) { savedApi = GM_getValue('api', null); revision++; }
       send('preferences', {
-        style, font, target, minParagraphLength, siteAuto, defaultTranslate, pageLanguage, excludedLanguages:[...excludedLanguages],
+        style, font, target, minParagraphWords, siteAuto, defaultTranslate, pageLanguage, excludedLanguages:[...excludedLanguages],
         excludedDomains:[...excludedDomains], blockedBy:blockedBy(),
         resetService, force, revision, enabled:!!activeApi() && !!savedApi,
         saved:savedApi && {base:savedApi.base, model:savedApi.model, hasKey:!!savedApi.key},
@@ -1587,9 +1605,9 @@
         target = data;
         GM_setValue('target', target);
         restartReading();
-      } else if (type === 'minParagraphLength' && validLength(data)) {
-        minParagraphLength = data;
-        GM_setValue('minParagraphLength', data);
+      } else if (type === 'minParagraphWords' && validWordCount(data)) {
+        minParagraphWords = data;
+        GM_setValue('minParagraphWords', data);
         if (session?.full) session.refilter();
       } else if (type === 'defaultTranslate' && typeof data === 'boolean') {
         defaultTranslate = data;
@@ -1738,13 +1756,13 @@
     lengthInput.step = '1';
     lengthInput.required = true;
     lengthInput.setAttribute('aria-label', '最短段落长度');
-    minimum.append('字符');
-    const lengthHint = make(reading, 'p', 'notice', '只统计文字和数字。填 0 可关闭长度限制，单段翻译不受影响。');
+    minimum.append('个单词');
+    const lengthHint = make(reading, 'p', 'notice', '跳过少于指定词数的段落。填 0 可关闭限制，单段翻译不受影响。');
     lengthHint.id = 'length-hint';
     lengthInput.setAttribute('aria-describedby', lengthHint.id);
     lengthInput.onchange = () => {
       const value = lengthInput.valueAsNumber;
-      if (lengthInput.validity.valid && Number.isSafeInteger(value)) send('minParagraphLength', value);
+      if (lengthInput.validity.valid && Number.isSafeInteger(value)) send('minParagraphWords', value);
       else lengthInput.value = lengthInput.defaultValue;
     };
     lengthInput.onkeydown = event => {
@@ -1957,8 +1975,8 @@
         }
       } else if (type === 'preferences') {
         ({style, font, target, enabled} = data);
-        lengthInput.defaultValue = data.minParagraphLength;
-        if (doc.activeElement !== lengthInput) lengthInput.value = data.minParagraphLength;
+        lengthInput.defaultValue = data.minParagraphWords;
+        if (doc.activeElement !== lengthInput) lengthInput.value = data.minParagraphWords;
         preferences();
         automationPreferences(data);
         if (data.resetService) {
