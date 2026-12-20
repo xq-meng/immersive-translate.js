@@ -57,7 +57,8 @@ npm test
 | 默认值、存储和旧设置迁移 | [preferences.js](./src/preferences.js)、[options.js](./src/options.js) |
 | 主体区域、通用评论和站点特殊规则 | [regions.js](./src/content/regions.js)、[discussions.js](./src/content/discussions.js)、[reddit.js](./src/content/reddit.js) |
 | 段落提取、跳过元素、占位符和译文样式 | [structure.js](./src/content/structure.js)、[blocks.js](./src/content/blocks.js)、[render.js](./src/content/render.js) |
-| 批次大小、并发、去重、补译和缓存 | [queue.js](./src/translation/queue.js) |
+| 批次大小、并发、去重和补译 | [queue.js](./src/translation/queue.js) |
+| 译文缓存和缓存设置 | [translation/cache.js](./src/translation/cache.js)、[settings/cache.js](./src/settings/cache.js) |
 | 网络请求、流式解析和服务协议 | [request.js](./src/translation/request.js)、[stream.js](./src/translation/stream.js)、[google.js](./src/translation/google.js)、[openai.js](./src/translation/openai.js) |
 | 顶部进度条和当前网站状态 | [progress.js](./src/progress.js) |
 | 设置页布局、各面板及样式 | [view.js](./src/settings/view.js)、[service.js](./src/settings/service.js)、[reading.js](./src/settings/reading.js)、[automation.js](./src/settings/automation.js)、[settings.css](./src/settings/settings.css) |
@@ -83,6 +84,12 @@ npm test
 | `accept(id, text)` | 每得到一段完整译文就调用。编号从 **1** 开始，对应输入顺序，允许乱序返回 |
 
 队列负责校验占位符、缓存译文、合并遗漏段落并补译一次。适配器应在本批处理完毕后结束 Promise，避免自行重复补译。完成适配后，在 `main.js` 选择服务，并同步更新服务面板、桥接层的服务校验、存储和本站自动翻译设置。
+
+### 维护翻译缓存
+
+队列先查整段缓存，未命中时才分段入队。只有全部片段成功并通过占位符检查后，才会保存完整译文。内存最多保留 400 条。持久化使用油猴存储的 32 个分区，每个分区最多 96 条、序列化后最多 24,000 个 UTF-16 码元。分区只保存 SHA-256 指纹、写入时间和译文。清空操作更换缓存标识，使清空前的在途请求无法写回。
+
+新增会影响译文的配置时，请将其纳入缓存标识，并为跨配置复用和过期处理补充测试。保持原文、密钥和译文远离网站的 localStorage、IndexedDB 和设置页消息。
 
 新增规则时可参考 [单元测试](./tests/unit)。涉及网页结构或跨标签页同步时，在 [浏览器测试](./tests/browser.mjs) 中加入能复现问题的精简网页，并同时验证应译和应跳过的内容。
 

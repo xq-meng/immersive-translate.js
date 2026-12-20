@@ -1,6 +1,7 @@
 import {fonts, languages, sourceLanguages, styles} from '../options.js';
 import {endpoint} from '../translation/endpoint.js';
 import {probe as testConnection} from '../translation/openai.js';
+import {cacheOptions, changeCache} from '../translation/cache.js';
 import settingsCSS from './settings.css';
 
 const settingsTabs = new Set();
@@ -41,7 +42,7 @@ export function openSettings(prefs, actions) {
       pageLanguage, excludedLanguages, excludedDomains, blockedBy} = prefs;
     send('preferences', {
       style, font, target, minParagraphWords, siteAuto, defaultTranslate, pageLanguage, excludedLanguages:[...excludedLanguages],
-      excludedDomains:[...excludedDomains], blockedBy,
+      excludedDomains:[...excludedDomains], blockedBy, cache:cacheOptions(),
       resetService, force, revision, enabled:!!prefs.activeApi && !!savedApi,
       saved:savedApi && {base:savedApi.base, model:savedApi.model, hasKey:!!savedApi.key},
     });
@@ -85,6 +86,16 @@ export function openSettings(prefs, actions) {
     if (type === 'close') return close();
     if (type === 'detach') return dispose();
     if (type === 'retry') return actions.retry();
+    if (['cacheEnabled', 'cacheDays', 'clearCache'].includes(type)) {
+      try {
+        if (!changeCache(type, data)) throw new Error();
+        send('cacheResult', {message:type === 'clearCache' ? '已清空所有网站的翻译缓存。' : ''});
+      } catch {
+        send('cacheResult', {error:'缓存操作失败，请检查油猴存储后重试。'});
+      }
+      syncSettings();
+      return;
+    }
     if (type === 'cancel') return probe?.abort();
     if (type === 'probe') {
       probe?.abort();

@@ -25,7 +25,9 @@ export class Reading {
     this.exceptions = new Set();
     this.records = new Map();
     this.work = new Set();
-    this.batches = new BatchQueue(this.controller.signal, service, prefs.target, onChange);
+    this.batches = new BatchQueue(this.controller.signal, service, prefs.target, onChange, {
+      sourceLanguage:prefs.pageLanguage, credential:prefs.activeApi?.key,
+    });
     this.dirty = new Set();
     this.roots = new Set();
     this.viewport = new IntersectionObserver(entries => {

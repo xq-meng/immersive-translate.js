@@ -2,6 +2,7 @@ import {make, card, icon} from './dom.js';
 import {automationPanel} from './automation.js';
 import {readingPanel} from './reading.js';
 import {servicePanel} from './service.js';
+import {cachePanel} from './cache.js';
 
 // This function runs in the new tab, without access to the reader's DOM or GM APIs.
 function settingsView(name) {
@@ -32,6 +33,7 @@ function settingsView(name) {
   const automation = automationPanel(right, send);
   const service = servicePanel(left, send, automation.disableSiteMode);
   const reading = readingPanel(left, send);
+  const cache = cachePanel(left, send);
 
   const keys = card(right, '快捷键', 'M4 5h16q2 0 2 2v10q0 2-2 2H4q-2 0-2-2V7q0-2 2-2M6 9h.2m3.8 0h.2m3.8 0h.2m3.8 0h.2M6 12h.2m3.8 0h.2m3.8 0h.2m3.8 0h.2M8 15h8');
   for (const [label, key] of [['翻译正文 / 恢复原文','S'], ['切换指针所在段落','Q']]) {
@@ -50,10 +52,12 @@ function settingsView(name) {
         break;
       case 'preferences':
         reading.update(data);
+        cache.update(data.cache);
         automation.update(data);
         service.update(data);
         break;
       case 'domainResult': automation.domainResult(data); break;
+      case 'cacheResult': cache.result(data); break;
       case 'result': service.result(data); break;
       case 'status': automation.setStatus(data); break;
     }

@@ -1,15 +1,10 @@
+import {lookup, storeTranslation} from './cache.js';
+
 const MAX_CHUNK_LENGTH = 1800;
 const MAX_BATCH_SIZE = 15;
 const FIRST_BATCH_BUDGET = 1000;
 const MAX_CONCURRENT = 2;
 const REQUEST_INTERVAL_MS = 200;
-const CACHE_LIMIT = 400;
-
-// Reuse validated translations across sessions in this page only.
-const cache = new Map();
-export function clearCache() {
-  cache.clear();
-}
 
 // Bound the request size, preferring sentence and word boundaries over hard splits.
 export function chunks(text) {
@@ -35,10 +30,12 @@ export function chunks(text) {
 // Deduplicate before packing, then schedule network requests rather than individual
 // DOM nodes. A slot only takes ownership of paragraphs when it is ready to send.
 export class BatchQueue {
-  constructor(signal, service, lang, onChange) {
+  constructor(signal, service, lang, onChange, {sourceLanguage = '', credential = ''} = {}) {
     this.signal = signal;
     this.lang = lang;
     this.service = service;
+    this.sourceLanguage = sourceLanguage;
+    this.credential = credential;
     this.onChange = onChange;
     this.paused = '';
     this.pending = new Map();
@@ -50,8 +47,10 @@ export class BatchQueue {
   }
 
   async translate(text, consumer) {
-    const key = JSON.stringify([this.service.id, this.lang, text]);
-    if (cache.has(key)) return cache.get(key);
+    const key = JSON.stringify([this.service.id, this.sourceLanguage, this.lang, text]);
+    const ticket = await lookup(key, this.credential);
+    this.signal.throwIfAborted();
+    if (ticket.value) return ticket.value;
     const values = [];
     for (const chunk of chunks(text)) {
       this.signal.throwIfAborted();
@@ -59,8 +58,9 @@ export class BatchQueue {
     }
     this.signal.throwIfAborted();
     const value = values.join(this.lang.startsWith('zh') || this.lang === 'ja' ? '' : ' ');
-    if (cache.size >= CACHE_LIMIT) cache.delete(cache.keys().next().value);
-    cache.set(key, value);
+    // Unchanged output is not displayed. Keep it out of persistent storage.
+    if (value === text) delete ticket.id;
+    storeTranslation(ticket, value);
     return value;
   }
 

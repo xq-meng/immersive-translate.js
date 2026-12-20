@@ -207,11 +207,11 @@ test('the word count syncs, persists, refilters without resending and accepts ze
   const second = await openSettings(page);
   const length = prefs.getByLabel('最短段落长度');
   assert.equal(await length.inputValue(),'2');
-  assert.equal(await prefs.locator('.minimum').innerText(),'个单词');
+  assert.equal(await prefs.locator('.minimum').filter({has:length}).innerText(),'个单词');
   await length.fill('3');
   await length.press('Enter');
   await count(page,1);
-  await second.waitForFunction(() => document.querySelector('input[type=number]').value === '3');
+  await second.waitForFunction(() => document.querySelector('[aria-label="最短段落长度"]').value === '3');
   const saved = await page.evaluate(()=>settings);
   assert.equal(saved.minParagraphWords,3);
   assert.deepEqual(await sent(page),['I agree.','A longer introduction']);
@@ -586,7 +586,7 @@ test('fresh defaults translate foreign articles, persist exceptions and sync the
   assert.equal((await sent(page)).length,1);
   await prefs.getByLabel('默认翻译').uncheck();
   await count(page,0);
-  await other.waitForFunction(()=>!document.querySelector('.switch').checked);
+  await other.getByLabel('默认翻译').and(other.locator(':not(:checked)')).waitFor();
   assert.equal(await page.evaluate(()=>settings.defaultTranslate), false);
   await other.getByLabel('默认翻译').check();
   await count(page,1);
@@ -1846,4 +1846,149 @@ test('stopping an active stream clears early translations and prevents late writ
   await page.waitForTimeout(100);
   assert.equal(await page.evaluate(()=>window.aborted),true);
   assert.equal(await page.locator(output).count(),0);
+});
+
+const cacheRows = settings => Object.entries(settings)
+  .filter(([key]) => /^translations:v1:\d+$/.test(key)).flatMap(([,rows]) => rows);
+
+test('persistent caching is opt-in, syncs across settings tabs and clears without retranslation', async t => {
+  const page = await setup(t, story(2), ai);
+  const prefs = await openSettings(page);
+  const other = await openSettings(page);
+  const enabled = prefs.getByLabel('持久化缓存');
+  const days = other.getByLabel('缓存有效期');
+  assert.equal(await enabled.isChecked(), false);
+  assert.equal(await days.inputValue(), '30');
+  assert.equal(await days.isDisabled(), true);
+  await menuToggle(page);
+  await count(page, 2);
+  assert.deepEqual(cacheRows(await page.evaluate(() => settings)), []);
+  await menuToggle(page);
+  await enabled.check();
+  await days.and(other.locator(':enabled')).waitFor();
+  for (const invalid of ['0','366','1.5','']) {
+    await days.fill(invalid);
+    await days.press('Enter');
+    assert.equal(await days.inputValue(), '30');
+  }
+  await days.fill('7');
+  await days.press('Enter');
+  await prefs.waitForFunction(() => document.querySelector('[aria-label="缓存有效期"]').value === '7');
+  await menuToggle(page);
+  await count(page, 2);
+  const saved = await page.evaluate(() => settings);
+  assert.equal(cacheRows(saved).length, 2);
+  assert.equal(saved.translationCachePolicy.days, 7);
+  await button(prefs, '清空缓存').click();
+  await prefs.getByText('已清空所有网站的翻译缓存。').waitFor();
+  assert.deepEqual(cacheRows(await page.evaluate(() => settings)), []);
+  assert.deepEqual(await page.evaluate(() => settings.api), api);
+  assert.equal(await page.locator(output).count(), 2);
+  assert.equal((await requests(page)).length, 2);
+  await menuToggle(page);
+  await menuToggle(page);
+  await count(page, 2);
+  assert.equal((await requests(page)).length, 3);
+  await enabled.uncheck();
+  await days.and(other.locator(':disabled')).waitFor();
+  const off = await page.evaluate(() => settings);
+  const after = await setup(t, story(3), off);
+  await toggle(after);
+  await count(after, 3);
+  assert.equal((await sent(after)).length, 3);
+  assert.deepEqual(cacheRows(await after.evaluate(() => settings)), cacheRows(off));
+});
+
+for (const provider of ['google', 'openai']) {
+  test(provider + ' reuses persisted paragraphs on a new page and batches only misses', async t => {
+    const page = await setup(t, story(10), {provider, api, translationCachePolicy:{enabled:true}});
+    await toggle(page);
+    await count(page, 10);
+    const saved = await page.evaluate(() => settings);
+    assert.equal(cacheRows(saved).length, 10);
+    assert.equal((await requests(page)).length, 1);
+    assert.deepEqual(await sent(page), Array.from({length:10}, (_,i) => 'Story number ' + (i+1)));
+    const again = await setup(t, story(10), saved, 'https://reader.test/other');
+    await toggle(again);
+    await count(again, 10);
+    assert.deepEqual(await sent(again), []);
+    assert.deepEqual(await again.locator(output).allTextContents(), await page.locator(output).allTextContents());
+    const edited = await setup(t, story(4).replace('number 1','version A').replace('number 3','version B'), saved);
+    await toggle(edited);
+    await count(edited, 4);
+    assert.deepEqual(await sent(edited), ['Story version A', 'Story version B']);
+    assert.equal((await requests(edited)).length, 1);
+    const other = await setup(t, story(2), saved, 'https://other.test/article');
+    await toggle(other);
+    await count(other, 2);
+    assert.equal((await sent(other)).length, 2);
+  });
+}
+
+test('cache entries omit credentials and source text and keep provider, key, language and model separate', async t => {
+  const html = '<article><p>Private source sentence.</p></article>';
+  const page = await setup(t, html, {...ai, translationCachePolicy:{enabled:true}});
+  await page.evaluate(() => window.reply = JSON.stringify({choices:[{message:{content:'模拟译文。'}}]}));
+  await toggle(page);
+  await count(page, 1);
+  const saved = await page.evaluate(() => settings);
+  const rows = cacheRows(saved);
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0][2], '模拟译文。');
+  assert.doesNotMatch(JSON.stringify(rows), /Private source|translate\.test|dummy-key|test-model|reader\.test/);
+  const replay = await setup(t, html, saved);
+  await toggle(replay);
+  await count(replay, 1);
+  assert.equal(await replay.locator(output).innerText(), '模拟译文。');
+  assert.deepEqual(await sent(replay), []);
+  for (const change of [{provider:'google'}, {api:{...api, key:'different'}}, {api:{...api, model:'next'}},
+    {api:{...api,base:'https://another.test'}}, {target:'ja'}]) {
+    const next = await setup(t, html, {...saved, ...change});
+    await toggle(next);
+    await count(next, 1);
+    assert.equal((await sent(next)).length, 1);
+  }
+});
+
+test('clearing the cache prevents a delayed response from restoring it', async t => {
+  const page = await setup(t, story(1), {...ai, translationCachePolicy:{enabled:true}});
+  const prefs = await openSettings(page);
+  await page.evaluate(() => window.delay = 900);
+  await menuToggle(page);
+  await page.waitForFunction(() => calls.length === 1);
+  await button(prefs, '清空缓存').click();
+  await prefs.getByText('已清空所有网站的翻译缓存。').waitFor();
+  await count(page, 1);
+  assert.deepEqual(cacheRows(await page.evaluate(() => settings)), []);
+  await page.evaluate(() => window.delay = 10);
+  await menuToggle(page);
+  await menuToggle(page);
+  await count(page, 1);
+  assert.equal((await requests(page)).length, 2);
+});
+
+test('automatic translation expires old results and does not persist unchanged text or rejected results', async t => {
+  const page = await loadPage(t, story(2), {translationCachePolicy:{enabled:true}}, undefined, 'en');
+  await count(page, 2);
+  const saved = await page.evaluate(() => settings);
+  const replay = await loadPage(t, story(2), saved, undefined, 'en');
+  await count(replay, 2);
+  assert.deepEqual(await sent(replay), []);
+  for (const row of cacheRows(saved)) row[1] -= 31 * 86400000;
+  const expired = await loadPage(t, story(2), saved, undefined, 'en');
+  await count(expired, 2);
+  assert.equal((await sent(expired)).length, 2);
+
+  const same = await setup(t, story(1), {...ai, translationCachePolicy:{enabled:true}});
+  await same.evaluate(() => window.reply = JSON.stringify({choices:[{message:{content:'Story number 1'}}]}));
+  await toggle(same);
+  await same.waitForFunction(() => calls.length === 1 && !document.querySelector('[role="progressbar"]'));
+  assert.deepEqual(cacheRows(await same.evaluate(() => settings)), []);
+
+  const rejected = await setup(t, '<p>Example with <code>literal</code> here.</p>', {...ai, translationCachePolicy:{enabled:true}});
+  await rejected.evaluate(() => window.reply = JSON.stringify({choices:[{message:{content:'缺少占位符'}}]}));
+  await toggle(rejected);
+  const prefs = await openSettings(rejected);
+  await prefs.locator('.failure').waitFor();
+  assert.deepEqual(cacheRows(await rejected.evaluate(() => settings)), []);
 });

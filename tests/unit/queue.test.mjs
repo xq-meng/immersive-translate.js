@@ -1,10 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {BatchQueue, chunks, clearCache} from '../../src/translation/queue.js';
+import {BatchQueue, chunks} from '../../src/translation/queue.js';
+import {clearMemory} from '../../src/translation/cache.js';
 import {summarize} from '../../src/progress.js';
 
 function makeQueue(translate, signal = new AbortController().signal) {
-  clearCache();
+  clearMemory();
   const service = {id:'test', limit:3000, overhead:0, single:() => false, translate};
   return new BatchQueue(signal, service, 'zh-CN', () => {});
 }

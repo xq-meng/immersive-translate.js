@@ -4,7 +4,7 @@ import {BLOCK, EXCLUDED} from './content/structure.js';
 import {readBlock} from './content/blocks.js';
 import {google} from './translation/google.js';
 import {openAI} from './translation/openai.js';
-import {clearCache} from './translation/queue.js';
+import {clearMemory, watchCache} from './translation/cache.js';
 import {Reading} from './reading.js';
 import {paintProgress, removeProgress, readingStatus} from './progress.js';
 import {openSettings, reportStatus, syncSettings} from './settings/bridge.js';
@@ -69,7 +69,7 @@ function start() {
   function switchProvider(next, config) {
     const previousKey = prefs.api?.key;
     if (!prefs.setProvider(next, config)) return;
-    if (previousKey !== prefs.api?.key) clearCache();
+    if (previousKey !== prefs.api?.key) clearMemory();
     if (automatic) applyAutomatic(true);
     else restartReading();
     updateUI();
@@ -126,6 +126,7 @@ function start() {
   }, true);
 
   new MutationObserver(recheckLanguage).observe(document.documentElement, {attributeFilter:['lang']});
+  watchCache(syncSettings);
   applyAutomatic();
   updateUI();
   GM_registerMenuCommand('打开设置', () => {
