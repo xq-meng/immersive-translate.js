@@ -2,7 +2,7 @@
 // @name         沉浸式翻译
 // @name:en      Immersive Translate
 // @namespace    urn:duidu:userscript
-// @version      0.16.1
+// @version      0.17.0
 // @description  自动翻译网页正文和评论，默认跳过简繁中文和未标注语言的页面。支持 Google 和 OpenAI 兼容接口。Alt+S 切换正文翻译，Alt+Q 切换当前段落。
 // @homepageURL  https://github.com/xq-meng/immersive-translate.js
 // @updateURL    https://raw.githubusercontent.com/xq-meng/immersive-translate.js/main/immersive-translate.user.js
@@ -17,6 +17,7 @@
 // @grant        GM_openInTab
 // @grant        GM_getValue
 // @grant        GM_setValue
+// @grant        GM_addValueChangeListener
 // @connect      translate.googleapis.com
 // @connect      *
 // ==/UserScript==
@@ -627,11 +628,11 @@
     return typeof value === "string" ? value.trim() : "";
   }
   async function readBatch(body, onDelta, signal) {
-    let raw = "", pending = "", sse = false, complete = false, received = false;
+    let raw = "", pending2 = "", sse = false, complete = false, received = false;
     function accept(text) {
-      pending += text;
-      const lines = pending.split("\n");
-      pending = lines.pop();
+      pending2 += text;
+      const lines = pending2.split("\n");
+      pending2 = lines.pop();
       for (const event of lines) {
         if (!event.startsWith("data:")) continue;
         sse = true;
@@ -821,17 +822,170 @@
     };
   }
 
+  // src/translation/cache.js
+  var POLICY = "translationCachePolicy";
+  var PREFIX = "translations:v1:";
+  var DAY = 864e5;
+  var BUCKETS = 32;
+  var BUCKET_SIZE = 24e3;
+  var BUCKET_ENTRIES = 96;
+  var MEMORY_LIMIT = 400;
+  var memory = /* @__PURE__ */ new Map();
+  function clearMemory() {
+    memory.clear();
+  }
+  function policy() {
+    let stored;
+    try {
+      stored = GM_getValue(POLICY, null);
+    } catch {
+    }
+    const { enabled = false, days = 30, generation = "" } = stored || {};
+    return { enabled: enabled === true, days: validDays(days) ? days : 30, generation };
+  }
+  function validDays(value) {
+    return Number.isInteger(value) && value >= 1 && value <= 365;
+  }
+  function cacheOptions() {
+    const { enabled, days } = policy();
+    return { enabled, days, available: !!globalThis.crypto?.subtle };
+  }
+  function watchCache(onChange) {
+    if (typeof GM_addValueChangeListener !== "function") return;
+    GM_addValueChangeListener(POLICY, (_key, _old, _next, remote) => {
+      if (!remote) return;
+      clearMemory();
+      onChange();
+    });
+  }
+  function fresh(time, days, now) {
+    return Number.isSafeInteger(time) && time <= now && now - time < days * DAY;
+  }
+  function validRows(rows, days, now) {
+    if (!Array.isArray(rows)) return [];
+    return rows.filter((row) => Array.isArray(row) && row.length === 3 && typeof row[0] === "string" && fresh(row[1], days, now) && typeof row[2] === "string" && row[2].trim());
+  }
+  function bucket(id) {
+    return PREFIX + parseInt(id.slice(0, 2), 16) % BUCKETS;
+  }
+  function clean(days, now, clear = false) {
+    for (let i = 0; i < BUCKETS; i++) {
+      const key = PREFIX + i;
+      const rows = GM_getValue(key, null);
+      if (rows == null) continue;
+      const kept = clear ? [] : validRows(rows, days, now);
+      if (!Array.isArray(rows) || kept.length !== rows.length) GM_setValue(key, kept);
+    }
+    GM_setValue(PREFIX + "cleaned", now);
+  }
+  function trimBucket(rows) {
+    let size = 2;
+    for (let i = 0; i < rows.length; i++) {
+      size += JSON.stringify(rows[i]).length + (i ? 1 : 0);
+      if (size > BUCKET_SIZE || i >= BUCKET_ENTRIES) return rows.slice(0, i);
+    }
+    return rows;
+  }
+  function changeCache(action, value) {
+    const options = policy();
+    if (action === "cacheDays" && validDays(value)) {
+      clean(Math.min(options.days, value), Date.now());
+      options.days = value;
+    } else if (action === "cacheEnabled" && typeof value === "boolean") {
+      options.enabled = value;
+    } else if (action === "clearCache") {
+      options.generation = crypto.getRandomValues(new Uint32Array(4)).join("-");
+    } else return false;
+    GM_setValue(POLICY, options);
+    clearMemory();
+    if (action === "clearCache") clean(options.days, Date.now(), true);
+    return true;
+  }
+  function remember(key, entry) {
+    if (!memory.has(key) && memory.size >= MEMORY_LIMIT) memory.delete(memory.keys().next().value);
+    memory.set(key, entry);
+  }
+  async function fingerprint(key, credential, generation) {
+    try {
+      const bytes = new TextEncoder().encode(JSON.stringify([generation, location.origin, credential, key]));
+      const hash = await crypto.subtle.digest("SHA-256", bytes);
+      return Array.from(new Uint8Array(hash), (byte) => byte.toString(16).padStart(2, "0")).join("");
+    } catch {
+      return null;
+    }
+  }
+  var pending;
+  function groupDigest(key, credential, generation) {
+    if (!pending) {
+      pending = /* @__PURE__ */ new Map();
+      queueMicrotask(async () => {
+        const group = pending;
+        pending = null;
+        const ids = await Promise.all([...group.values()].map((item) => item.digest));
+        let index = 0;
+        for (const item of group.values()) item.resolve(ids[index++]);
+      });
+    }
+    if (!pending.has(key)) {
+      const digest = fingerprint(key, credential, generation);
+      let resolve;
+      const result = new Promise((done) => {
+        resolve = done;
+      });
+      pending.set(key, { digest, resolve, result });
+    }
+    return pending.get(key).result;
+  }
+  async function lookup(key, credential) {
+    const { enabled, days, generation } = policy();
+    const ticket = { key, generation };
+    const cached = memory.get(key);
+    if (cached && cached.generation === generation && fresh(cached.time, days, Date.now())) {
+      return { ...ticket, value: cached.value };
+    }
+    if (!enabled || !globalThis.crypto?.subtle) return ticket;
+    const id = await groupDigest(key, credential, generation);
+    if (!id) return ticket;
+    try {
+      const now = Date.now();
+      const current = policy();
+      if (!current.enabled || current.generation !== generation || current.days !== days) return ticket;
+      if (!fresh(GM_getValue(PREFIX + "cleaned", 0), 1, now)) clean(days, now);
+      const rows = validRows(GM_getValue(bucket(id), []), days, now);
+      const match = rows.find((row) => row[0] === id);
+      if (match) {
+        remember(key, { generation, time: match[1], value: match[2] });
+        return { ...ticket, value: match[2] };
+      }
+      ticket.id = id;
+    } catch {
+    }
+    return ticket;
+  }
+  function storeTranslation(ticket, value) {
+    const { key, id, generation } = ticket;
+    const time = Date.now();
+    try {
+      const current = policy();
+      if (current.generation !== generation) return;
+      remember(key, { generation, time, value });
+      if (!id || !current.enabled) return;
+      const storageKey = bucket(id);
+      const row = [id, time, value];
+      const rows = validRows(GM_getValue(storageKey, []), current.days, time);
+      if (rows.some((entry) => entry[0] === id)) return;
+      const kept = trimBucket([row, ...rows]);
+      if (kept.length) GM_setValue(storageKey, kept);
+    } catch {
+    }
+  }
+
   // src/translation/queue.js
   var MAX_CHUNK_LENGTH = 1800;
   var MAX_BATCH_SIZE = 15;
   var FIRST_BATCH_BUDGET = 1e3;
   var MAX_CONCURRENT = 2;
   var REQUEST_INTERVAL_MS = 200;
-  var CACHE_LIMIT = 400;
-  var cache = /* @__PURE__ */ new Map();
-  function clearCache() {
-    cache.clear();
-  }
   function chunks(text) {
     const result = [];
     const midpoint = MAX_CHUNK_LENGTH / 2;
@@ -852,10 +1006,12 @@
     return result;
   }
   var BatchQueue = class {
-    constructor(signal, service, lang, onChange) {
+    constructor(signal, service, lang, onChange, { sourceLanguage = "", credential = "" } = {}) {
       this.signal = signal;
       this.lang = lang;
       this.service = service;
+      this.sourceLanguage = sourceLanguage;
+      this.credential = credential;
       this.onChange = onChange;
       this.paused = "";
       this.pending = /* @__PURE__ */ new Map();
@@ -866,8 +1022,10 @@
       signal.addEventListener("abort", () => this.stop(), { once: true });
     }
     async translate(text, consumer) {
-      const key = JSON.stringify([this.service.id, this.lang, text]);
-      if (cache.has(key)) return cache.get(key);
+      const key = JSON.stringify([this.service.id, this.sourceLanguage, this.lang, text]);
+      const ticket = await lookup(key, this.credential);
+      this.signal.throwIfAborted();
+      if (ticket.value) return ticket.value;
       const values = [];
       for (const chunk of chunks(text)) {
         this.signal.throwIfAborted();
@@ -875,8 +1033,8 @@
       }
       this.signal.throwIfAborted();
       const value = values.join(this.lang.startsWith("zh") || this.lang === "ja" ? "" : " ");
-      if (cache.size >= CACHE_LIMIT) cache.delete(cache.keys().next().value);
-      cache.set(key, value);
+      if (value === text) delete ticket.id;
+      storeTranslation(ticket, value);
       return value;
     }
     enqueue(text, consumer) {
@@ -1119,7 +1277,10 @@
       this.exceptions = /* @__PURE__ */ new Set();
       this.records = /* @__PURE__ */ new Map();
       this.work = /* @__PURE__ */ new Set();
-      this.batches = new BatchQueue(this.controller.signal, service, prefs.target, onChange);
+      this.batches = new BatchQueue(this.controller.signal, service, prefs.target, onChange, {
+        sourceLanguage: prefs.pageLanguage,
+        credential: prefs.activeApi?.key
+      });
       this.dirty = /* @__PURE__ */ new Set();
       this.roots = /* @__PURE__ */ new Set();
       this.viewport = new IntersectionObserver((entries) => {
@@ -1861,6 +2022,50 @@
     return { update, result };
   }
 
+  // src/settings/cache.js
+  function cachePanel(parent, send) {
+    const panel = card(parent, "翻译缓存", "M4 6a8 3 0 1 0 16 0 8 3 0 1 0-16 0M4 6v12a8 3 0 0 0 16 0V6M4 12a8 3 0 0 0 16 0");
+    const clear = make(panel.querySelector("h2"), "button", "link edit", "清空缓存");
+    clear.onclick = () => send("clearCache");
+    const toggle = make(panel, "label", "row");
+    make(toggle, "span", "", "持久化缓存");
+    const enabled = make(toggle, "input", "switch");
+    enabled.type = "checkbox";
+    enabled.onchange = () => send("cacheEnabled", enabled.checked);
+    const row = make(panel, "label", "row");
+    make(row, "span", "", "缓存有效期");
+    const field = make(row, "span", "minimum");
+    const days = make(field, "input", "field");
+    days.type = "number";
+    days.min = "1";
+    days.max = "365";
+    days.required = true;
+    days.setAttribute("aria-label", "缓存有效期");
+    field.append("天");
+    days.onchange = () => {
+      if (days.validity.valid) send("cacheDays", days.valueAsNumber);
+      else days.value = days.defaultValue;
+    };
+    days.onkeydown = (event) => {
+      if (event.key === "Enter" && !event.isComposing) days.blur();
+    };
+    const hint = make(panel, "p", "notice");
+    const feedback = make(panel, "p", "feedback");
+    feedback.setAttribute("role", "status");
+    function update(options) {
+      enabled.checked = options.enabled;
+      days.disabled = !options.enabled;
+      days.defaultValue = options.days;
+      if (document.activeElement !== days) days.value = options.days;
+      hint.textContent = !options.enabled ? "开启后，译文将以明文保存在油猴中，刷新或重访同一网站时可复用。关闭后保留已有缓存，可手动清空。" : options.available ? "译文以明文保存在油猴中，仅在同一网站复用。有效期为 1 至 365 天，清空会移除所有网站的缓存。" : "当前页面不支持持久化缓存，仅使用本页内存。";
+    }
+    function result({ error, message }) {
+      feedback.classList.toggle("error", !!error);
+      feedback.textContent = error || message;
+    }
+    return { update, result };
+  }
+
   // src/settings/view.js
   function settingsView(name) {
     const channel = new BroadcastChannel(name);
@@ -1891,6 +2096,7 @@
     const automation = automationPanel(right, send);
     const service = servicePanel(left, send, automation.disableSiteMode);
     const reading = readingPanel(left, send);
+    const cache = cachePanel(left, send);
     const keys = card(right, "快捷键", "M4 5h16q2 0 2 2v10q0 2-2 2H4q-2 0-2-2V7q0-2 2-2M6 9h.2m3.8 0h.2m3.8 0h.2m3.8 0h.2M6 12h.2m3.8 0h.2m3.8 0h.2m3.8 0h.2M8 15h8");
     for (const [label, key] of [["翻译正文 / 恢复原文", "S"], ["切换指针所在段落", "Q"]]) {
       const row = make(keys, "div", "row");
@@ -1907,11 +2113,15 @@
           break;
         case "preferences":
           reading.update(data);
+          cache.update(data.cache);
           automation.update(data);
           service.update(data);
           break;
         case "domainResult":
           automation.domainResult(data);
+          break;
+        case "cacheResult":
+          cache.result(data);
           break;
         case "result":
           service.result(data);
@@ -1963,6 +2173,7 @@
         excludedLanguages: [...excludedLanguages],
         excludedDomains: [...excludedDomains],
         blockedBy: blockedBy2,
+        cache: cacheOptions(),
         resetService,
         force,
         revision,
@@ -2007,6 +2218,16 @@
       if (type === "close") return close();
       if (type === "detach") return dispose();
       if (type === "retry") return actions.retry();
+      if (["cacheEnabled", "cacheDays", "clearCache"].includes(type)) {
+        try {
+          if (!changeCache(type, data)) throw new Error();
+          send("cacheResult", { message: type === "clearCache" ? "已清空所有网站的翻译缓存。" : "" });
+        } catch {
+          send("cacheResult", { error: "缓存操作失败，请检查油猴存储后重试。" });
+        }
+        syncSettings();
+        return;
+      }
       if (type === "cancel") return probe2?.abort();
       if (type === "probe") {
         probe2?.abort();
@@ -2097,7 +2318,7 @@
     function switchProvider(next, config) {
       const previousKey = prefs.api?.key;
       if (!prefs.setProvider(next, config)) return;
-      if (previousKey !== prefs.api?.key) clearCache();
+      if (previousKey !== prefs.api?.key) clearMemory();
       if (automatic) applyAutomatic(true);
       else restartReading();
       updateUI();
@@ -2154,6 +2375,7 @@
       }
     }, true);
     new MutationObserver(recheckLanguage).observe(document.documentElement, { attributeFilter: ["lang"] });
+    watchCache(syncSettings);
     applyAutomatic();
     updateUI();
     GM_registerMenuCommand("打开设置", () => {
