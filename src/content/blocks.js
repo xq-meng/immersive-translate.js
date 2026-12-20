@@ -3,9 +3,9 @@ import {EXCLUDED, PROSE, SKIP, boundary, LITERAL, COMMENT_UI, OWN, extra, region
 import {inlineComment} from './discussions.js';
 import {REDDIT, COMMENT_BODY} from './reddit.js';
 
-export function readBlock(el, prefs, {manual = false, discussion = false} = {}) {
+export function readBlock(el, prefs, {manual = false, discussion = false, rule} = {}) {
   if (!el.isConnected || el.closest(EXCLUDED) || !visible(el)) return [];
-  const outsideArticle = !manual && !discussion && !el.closest(PROSE) && !(REDDIT && el.closest(COMMENT_BODY));
+  const outsideArticle = !manual && !discussion && !rule?.include && !el.closest(PROSE) && !(REDDIT && el.closest(COMMENT_BODY));
   const generic = outsideArticle && el.matches('div,li,td,th,section,main,body');
   if (outsideArticle && el.closest('header') && !el.matches('h1')) return [];
   if (generic) {
@@ -19,7 +19,7 @@ export function readBlock(el, prefs, {manual = false, discussion = false} = {}) 
       raw += node.data;
       if ((generic || discussion) && /\p{L}/u.test(node.data) && !node.parentElement.closest('a')) hasProse = true;
     } else if (node.nodeType === Node.ELEMENT_NODE) {
-      if (node.matches(SKIP + ',' + boundary) || (!manual && extra(node))) return;
+      if (node.matches(SKIP + ',' + boundary) || (rule?.exclude && node.matches(rule.exclude)) || (!manual && extra(node))) return;
       if (discussion && (COMMENT_UI.test(regionName(node)) || inlineComment(node) || node.matches('[rel="author"]'))) return;
       if (node.tagName === 'BR') { raw += '\n'; return; }
       if (!visible(node) && getComputedStyle(node).display !== 'contents') return;

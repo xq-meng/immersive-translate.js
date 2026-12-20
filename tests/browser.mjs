@@ -1992,3 +1992,170 @@ test('automatic translation expires old results and does not persist unchanged t
   await prefs.locator('.failure').waitFor();
   assert.deepEqual(cacheRows(await rejected.evaluate(() => settings)), []);
 });
+
+// Site fixtures use the public OpenReview component structure and synthetic text.
+const reviewField = (label, content, extra = '') =>
+  '<div><strong class="note-content-field">' + label + ':</strong> ' + extra +
+  '<span class="note-content-value">' + content + '</span></div>';
+
+test('OpenReview skips even multiword venue names but keeps news and explicit single-paragraph requests', async t => {
+  const page = await loadPage(t, `<main><section id="news"><h4>Important submission news</h4></section>
+    <section id="active-venues"><ul class="conferences list-unstyled"><li><h2>Active Conference Title</h2></li></ul></section>
+    <section id="all-venues"><ul class="conferences list-inline"><li><h2><a href="/group?id=x">Long Venue Name</a></h2></li></ul></section>
+    </main>`, {minParagraphWords:0}, 'https://openreview.net/', 'en');
+  await count(page, 1);
+  assert.deepEqual(await sent(page), ['Important submission news']);
+  await page.locator('a').hover();
+  await page.keyboard.press('Alt+q');
+  await count(page, 2);
+  assert.equal((await sent(page)).at(-1), 'Long Venue Name');
+  const list = await loadPage(t, `<main><p>More conference details</p>
+    <ul class="row_abc"><li><h2><a href="/group?id=test">Long Venue Name</a></h2></li></ul>
+    </main>`, {}, 'https://openreview.net/all-venues', 'en');
+  await count(list, 1);
+  assert.deepEqual(await sent(list), ['More conference details']);
+});
+
+test('OpenReview separates topic text, inline reviews and Markdown from controls and hidden fields', async t => {
+  const page = await loadPage(t, `<main><div class="forum-note">
+    <div class="forum-title"><h2 class="citation_title">Research paper title</h2><div class="forum-content-link">Download full paper</div></div>
+    <div class="forum-authors">Author One and Author Two</div>
+    <div class="note-content">${reviewField('Keywords','Machine learning')}
+      ${reviewField('TL;DR','Brief paper summary')}
+      ${reviewField('Abstract','A complete abstract')}
+      ${reviewField('Comments','Private draft text','<span class="private-contents-icon"></span>')}
+    </div></div><div class="forum-replies-container"><div id="forum-replies">
+    <div class="note"><div class="heading"><h4><strong>Reviewer suggestions</strong></h4></div>
+      <div class="subheading">Reviewer Alice</div><div class="note-content">
+      ${reviewField('Rating','Eight out of ten')}${reviewField('Reviewer Confidence','Very confident')}
+      ${reviewField('Confidential Comments To Area Chair','Do not share this')}
+      <div><strong class="note-content-field">Strengths:</strong>
+        <div class="note-content-value markdown-rendered"><p>The examples help.</p><ul><li>Excellent evidence here.</li></ul></div></div>
+      </div><div class="note"><div class="heading"><h4><span>Reply by anonymous reviewer</span></h4></div>
+      <div class="note-content">${reviewField('Reply','We appreciate this feedback.')}</div></div></div>
+    <div class="note-private"><div class="note-content">${reviewField('Review','Private review content')}</div></div>
+    <div class="note deleted"><div class="note-content">${reviewField('Review','Deleted review content')}</div></div>
+    <form><div class="note-content">${reviewField('Review','Editable draft text')}</div></form>
+    </div></div></main>`, ai, 'https://openreview.net/forum?id=test', 'en');
+  await count(page, 7);
+  assert.deepEqual((await sent(page)).sort(), ['Research paper title','Brief paper summary','A complete abstract',
+    'Reviewer suggestions','The examples help.','Excellent evidence here.','We appreciate this feedback.'].sort());
+  await page.locator('.note-content-value').filter({hasText:'A complete abstract'}).hover();
+  await page.keyboard.press('Alt+q');
+  await count(page, 6);
+  assert.equal((await sent(page)).length, 7);
+});
+
+test('OpenReview waits for dynamic review fields, observes expansion, edits and removal', async t => {
+  const page = await loadPage(t, '<main><p>Loading the submission</p><div id="forum-replies"></div></main>',
+    {}, 'https://openreview.net/forum?id=dynamic', 'en');
+  await page.waitForTimeout(280);
+  assert.deepEqual(await sent(page), []);
+  await page.locator('#forum-replies').evaluate((el, fields) => {
+    el.innerHTML = '<div class="note-content-container collapsed"><div class="note-content">' + fields + '</div></div>';
+  }, reviewField('Summary', 'Delayed reviewer summary'));
+  await page.waitForTimeout(320);
+  assert.deepEqual(await sent(page), []);
+  await page.locator('.note-content-container').evaluate(el => el.classList.remove('collapsed'));
+  await count(page, 1);
+  await page.locator('.note-content-value').evaluate(el => el.firstChild.data = 'New reviewer summary');
+  await page.locator(output).filter({hasText:'New reviewer summary'}).waitFor();
+  await page.locator('.note-content-field').evaluate(el => el.firstChild.data = 'Rating:');
+  await count(page, 0);
+  assert.deepEqual(await sent(page), ['Delayed reviewer summary','New reviewer summary']);
+});
+
+test('OpenReview handles search and group listings after a same-document route change', async t => {
+  for (const route of ['search','group']) {
+    const page = await loadPage(t, '<main><p>Home page news</p></main>', {}, 'https://openreview.net/', 'en');
+    await count(page, 1);
+    await page.evaluate(({route,fields}) => {
+      history.pushState(null,'','/' + route + '?id=example');
+      document.querySelector('main').innerHTML = '<p>Filter your results</p><div class="note"><h4><a>New article title</a>' +
+        '<a class="pdf-link">View full paper</a></h4><div class="note-authors">Sample Author</div>' +
+        '<div class="note-content">' + fields + '</div></div>';
+    }, {route, fields:reviewField('Abstract','New article abstract')});
+    await count(page, 2);
+    assert.deepEqual(await sent(page), ['Home page news','New article title','New article abstract']);
+  }
+});
+
+test('arXiv abstract pages keep the paper title and abstract without labels or author metadata', async t => {
+  const page = await loadPage(t, `<main><div class="subheader"><h1>Computer Science</h1></div><div id="abs">
+    <h1 class="title mathjax"><span class="descriptor">Title:</span>Sample research article</h1>
+    <div class="authors">Sample Author</div><div id="download-button-info">View a PDF copy</div>
+    <blockquote class="abstract mathjax"><span class="descriptor">Abstract:</span>We propose a new algorithm.</blockquote>
+    <div class="metatable"><p>Subject area information</p></div></div>
+    <section class="submission-history"><h2>Submission history</h2></section></main>`,
+    {}, 'https://arxiv.org/abs/2601.00123v2', 'en');
+  await count(page, 2);
+  assert.deepEqual(await sent(page), ['Sample research article','We propose a new algorithm.']);
+  await menuToggle(page);
+  await count(page, 0);
+  assert.equal(await page.locator('h1.title').innerText(), 'Title:Sample research article');
+});
+
+test('arXiv HTML retains captions and inline math while skipping indexes, tables, equations and bibliography', async t => {
+  const page = await loadPage(t, `<article class="ltx_document">
+    <h1 class="ltx_title">Paper title</h1><div class="ltx_authors"><p>Alice Example</p></div>
+    <section class="ltx_abstract"><p>Our paper abstract</p></section>
+    <div class="ltx_TOC"><p>Table of contents</p></div>
+    <section><h2 class="ltx_title"><span class="ltx_tag">2.1 </span>Main results</h2>
+    <p class="ltx_p">We compute <math><mi>x</mi></math> exactly.</p>
+    <table class="ltx_equation"><tr><td>Display equation</td></tr></table>
+    <figure><table class="ltx_tabular"><tr><td>Data cell</td></tr></table>
+      <figcaption class="ltx_caption"><span class="ltx_tag">Table 1:</span>Measured quality</figcaption></figure></section>
+    <section class="ltx_bibliography"><h2>All references</h2><p>Never send this citation.</p></section>
+    </article><div class="comments"><article><p>Unrelated site discussion</p><time>Today</time></article></div>`,
+    ai, 'https://arxiv.org/html/2601.00123v1', 'en');
+  await count(page, 5);
+  assert.deepEqual(await sent(page), ['Paper title','Our paper abstract','Main results','We compute ⟦1⟧ exactly.','Measured quality']);
+  assert.match(await page.locator('p.ltx_p ' + output).innerText(), /We compute x exactly/);
+  await page.locator('.ltx_bibliography p').hover();
+  await page.keyboard.press('Alt+q');
+  await count(page, 6);
+  assert.equal((await sent(page)).at(-1), 'Never send this citation.');
+});
+
+test('arXiv lists include available abstracts without submission comments', async t => {
+  const page = await loadPage(t, `<main><div id="dlpage"><h1>Artificial Intelligence</h1>
+    <dl id="articles"><dt>Download paper</dt><dd><div class="meta">
+      <div class="list-title"><span class="descriptor">Title:</span>Efficient neural networks</div>
+      <div class="list-authors">Many authors</div><div class="list-comments">Conference preprint</div>
+      <div class="list-subjects">Machine learning</div><p class="mathjax">The abstract goes here.</p>
+    </div></dd></dl></div></main>`, {}, 'https://arxiv.org/list/cs.AI/new', 'en');
+  await count(page, 2);
+  assert.deepEqual(await sent(page), ['Efficient neural networks', 'The abstract goes here.']);
+});
+
+test('arXiv search switches between visible abstract variants and excludes the expand link', async t => {
+  const page = await loadPage(t, `<main><ol><li class="arxiv-result">
+    <p class="list-title">Download full text</p><p class="title">A search result</p><p class="authors">Some Author</p>
+    <p class="abstract"><span class="search-hit">Abstract</span>:
+    <span class="abstract-short">Short abstract here. <a onclick="">Read more</a></span>
+    <span class="abstract-full" style="display:none">A longer abstract here. <a onclick="">Show less</a></span></p>
+    </li></ol></main>`, {}, 'https://arxiv.org/search/?query=test', 'en');
+  await count(page, 2);
+  assert.deepEqual(await sent(page), ['A search result', 'Short abstract here.']);
+  await page.evaluate(() => {
+    document.querySelector('.abstract-short').style.display = 'none';
+    document.querySelector('.abstract-full').style.display = 'inline';
+  });
+  await page.locator('.abstract-full ' + output).waitFor();
+  await count(page, 2);
+  assert.deepEqual(await sent(page), ['A search result','Short abstract here.','A longer abstract here.']);
+});
+
+test('site rules cannot match a lookalike host or unrelated path, and preserve opt-outs', async t => {
+  for (const url of ['https://arxiv.org.example.test/abs/1','https://arxiv.org/help/abs/1','https://openreview.net/forum-tools']) {
+    const page = await loadPage(t, '<article><p>Generic article content</p></article>', {}, url, 'en');
+    await count(page, 1);
+    assert.deepEqual(await sent(page), ['Generic article content']);
+  }
+  const page = await loadPage(t, '<main><h1 class="title">Article title</h1></main>',
+    {excludedDomains:['arxiv.org']},'https://arxiv.org/abs/1','en');
+  await page.waitForTimeout(280);
+  assert.deepEqual(await sent(page), []);
+  await menuToggle(page);
+  await count(page, 1);
+});

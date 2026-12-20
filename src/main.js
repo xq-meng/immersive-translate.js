@@ -1,6 +1,7 @@
 import {Preferences, readDomains} from './preferences.js';
 import {normalizeLanguage, shouldTranslate} from './rules.js';
-import {BLOCK, EXCLUDED} from './content/structure.js';
+import {EXCLUDED} from './content/structure.js';
+import {closestBlock} from './content/sites/index.js';
 import {readBlock} from './content/blocks.js';
 import {google} from './translation/google.js';
 import {openAI} from './translation/openai.js';
@@ -49,7 +50,7 @@ function start() {
 
   function toggleParagraph(element) {
     if (!element || element.closest(EXCLUDED)) return;
-    const el = element.closest(BLOCK);
+    const el = closestBlock(element, session?.rule);
     if (!el || !readBlock(el, prefs, {manual:true}).length) return;
     if (!session) {
       automatic = false;

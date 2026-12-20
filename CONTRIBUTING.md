@@ -56,12 +56,40 @@ npm test
 | 自动翻译条件、语言和域名归一化、最短词数 | [rules.js](./src/rules.js) |
 | 默认值、存储和旧设置迁移 | [preferences.js](./src/preferences.js)、[options.js](./src/options.js) |
 | 主体区域、通用评论和站点特殊规则 | [regions.js](./src/content/regions.js)、[discussions.js](./src/content/discussions.js)、[reddit.js](./src/content/reddit.js) |
+| 声明式网站适配 | [sites/index.js](./src/content/sites/index.js)、[openreview.js](./src/content/sites/openreview.js)、[arxiv.js](./src/content/sites/arxiv.js) |
 | 段落提取、跳过元素、占位符和译文样式 | [structure.js](./src/content/structure.js)、[blocks.js](./src/content/blocks.js)、[render.js](./src/content/render.js) |
 | 批次大小、并发、去重和补译 | [queue.js](./src/translation/queue.js) |
 | 译文缓存和缓存设置 | [translation/cache.js](./src/translation/cache.js)、[settings/cache.js](./src/settings/cache.js) |
 | 网络请求、流式解析和服务协议 | [request.js](./src/translation/request.js)、[stream.js](./src/translation/stream.js)、[google.js](./src/translation/google.js)、[openai.js](./src/translation/openai.js) |
 | 顶部进度条和当前网站状态 | [progress.js](./src/progress.js) |
 | 设置页布局、各面板及样式 | [view.js](./src/settings/view.js)、[service.js](./src/settings/service.js)、[reading.js](./src/settings/reading.js)、[automation.js](./src/settings/automation.js)、[settings.css](./src/settings/settings.css) |
+
+### 维护网站规则
+
+规则随脚本打包，由仓库统一维护。新增站点时，在 `src/content/sites/` 下添加一个文件，并在 `index.js` 的 `sites` 数组中注册。一个站点可以按路径配置多类页面。
+
+```js
+export const example = {
+  hosts: ['papers.example.org'],
+  pages: [
+    {path:/^\/paper\//, include:'h1, .abstract, .paper-body', exclude:'.authors, .references'},
+    {path:/^\/$/, exclude:'.venue-directory'},
+  ],
+};
+```
+
+| 字段 | 匹配方式 |
+| --- | --- |
+| `hosts` | 精确匹配主机名，支持的子域名需分别列出 |
+| `path` | 对 `location.pathname` 匹配，第一条命中的规则生效。未命中时沿用通用正文和评论识别 |
+| `include` | 可选的正文根元素选择器。指定后只读取这些区域及其下的段落。没有匹配项时等待动态加载，避免将侧栏或加载提示作为正文。可直接选中承载完整段落的 `span` |
+| `exclude` | 跳过匹配元素、子树和段落内的标签。只配置排除项时，保留通用识别 |
+| `field` | 根据同级字段名过滤内容。用 `value` 指定内容容器、`label` 指定同级标签、`ignore` 正则匹配标签文本。详见 OpenReview 示例 |
+| `watchStyle` | 仅对通过行内样式切换可见段落的页面开启，如 arXiv 搜索摘要 |
+
+优先选择稳定的语义类名和结构，避开构建生成的随机类名。正则表达式不要使用带状态的 `g` 或 `y` 标记。通用的表单、导航、隐藏元素和可编辑内容过滤继续生效。涉及帖子 ID 等动态关联的逻辑可参考 Reddit 的专用实现。
+
+在 `tests/browser.mjs` 中用虚构文本复现网页结构，同时断言翻译请求中应该出现和应该跳过的文字。覆盖展开、收起、站内跳转或延迟加载等相关操作。OpenReview 可参考 [ForumNote](https://github.com/openreview/openreview-web/blob/0a5580a786ac8e8d5dbaa9331f042a133636f062/components/forum/ForumNote.js)、[ForumReply](https://github.com/openreview/openreview-web/blob/0a5580a786ac8e8d5dbaa9331f042a133636f062/components/forum/ForumReply.js) 和 [NoteContent](https://github.com/openreview/openreview-web/blob/0a5580a786ac8e8d5dbaa9331f042a133636f062/components/NoteContent.js)。
 
 ### 添加设置
 

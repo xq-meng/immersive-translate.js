@@ -3,6 +3,7 @@ import {needsTranslation} from './rules.js';
 import {readBlock, unchanged} from './content/blocks.js';
 import {render, styleTranslation} from './content/render.js';
 import {mainRegions} from './content/regions.js';
+import {siteFor, ruleFor, siteExcluded, siteRegions, inSiteRegion, closestBlock} from './content/sites/index.js';
 import {REDDIT, COMMENT_BODY, redditPostId, redditCommentAllowed} from './content/reddit.js';
 import {discussionRoot, discussionText, inlineComment, findDiscussions} from './content/discussions.js';
 import {
@@ -17,6 +18,7 @@ export class Reading {
     this.onChange = onChange;
     this.onEmpty = onEmpty;
     this.full = full;
+    this.site = full ? siteFor(location.hostname) : undefined;
     this.controller = new AbortController();
     this.near = new Set();
     this.regions = [];
@@ -47,15 +49,23 @@ export class Reading {
       attributes: true, attributeOldValue: true,
       attributeFilter: ['hidden', 'open', 'aria-hidden', 'translate', 'contenteditable', 'role', 'class', 'id',
         'aria-label', 'aria-labelledby', 'itemprop', 'itemtype', 'data-testid', 'data-comment-id', 'data-reply-id',
+        ...(this.site && this.site.pages.some(page => page.watchStyle) ? ['style'] : []),
         ...(REDDIT ? ['slot', 'post-id', 'postid', 'collapsed', 'is-comment-deleted'] : [])],
     });
-    if (full && REDDIT) window.navigation?.addEventListener('currententrychange', () => this.changed([]),
-      { signal: this.controller.signal });
+    if (full && (REDDIT || this.site)) {
+      const navigation = () => this.changed([]);
+      const options = {signal:this.controller.signal};
+      window.navigation?.addEventListener('currententrychange', navigation, options);
+      window.addEventListener('popstate', navigation, options);
+    }
     if (full) this.selectContent();
   }
 
   inContent(el) {
     if (REDDIT && this.postId !== redditPostId()) return false;
+    if (this.site && this.rule !== ruleFor(this.site, location.pathname)) return false;
+    if (this.rule?.include) return inSiteRegion(el, this.rule);
+    if (siteExcluded(el, this.rule)) return false;
     const discussion = discussionRoot(el, this.discussions);
     if (discussion) return discussionText(el, discussion);
     const region = this.regions.find(root => root.contains(el));
@@ -66,12 +76,15 @@ export class Reading {
 
   selectContent() {
     this.postId = redditPostId();
+    const rule = ruleFor(this.site, location.pathname);
+    const changedRule = this.rule !== rule;
+    this.rule = rule;
     // Keep discussion roots separate from prose scoring, even when they
     // are siblings of the article. Nested replies share the same observer.
-    if (!REDDIT) this.discussions = findDiscussions();
-    const regions = mainRegions(this.postId, this.discussions);
+    this.discussions = REDDIT || rule?.include ? new Set() : findDiscussions();
+    const regions = rule?.include ? siteRegions(rule) : mainRegions(this.postId, this.discussions);
     regions.push(...this.discussions);
-    if (regions.length === this.regions.length && regions.every((el, i) => el === this.regions[i])) return;
+    if (!changedRule && regions.length === this.regions.length && regions.every((el, i) => el === this.regions[i])) return;
     this.regions = regions;
     this.viewport.disconnect();
     this.near.clear();
@@ -93,16 +106,20 @@ export class Reading {
       return;
     }
     if (!this.inContent(root)) return;
-    if (root.matches(BLOCK)) this.viewport.observe(root);
-    for (const el of root.querySelectorAll(BLOCK)) this.viewport.observe(el);
+    if (root.matches(BLOCK) || (this.rule?.include && root.matches(this.rule.include))) this.viewport.observe(root);
+    for (const el of root.querySelectorAll(BLOCK)) {
+      if (!this.rule?.exclude || !el.closest(this.rule.exclude)) this.viewport.observe(el);
+    }
   }
 
   changed(list) {
     if (this.full && REDDIT && this.postId !== redditPostId()) this.roots.add(document.body);
+    if (this.site && this.rule !== ruleFor(this.site, location.pathname)) this.roots.add(document.body);
     for (const m of list) {
       const el = m.target.nodeType === Node.ELEMENT_NODE ? m.target : m.target.parentElement;
       if (!el || el.closest(OWN)) continue;
-      if (m.type === 'attributes' && ['class', 'id'].includes(m.attributeName) &&
+      if (m.attributeName === 'style' && !this.rule?.watchStyle) continue;
+      if (!this.rule && m.type === 'attributes' && ['class', 'id'].includes(m.attributeName) &&
           !(this.postId && m.attributeName === 'id') &&
           !el.matches(LANDMARK) && !this.regions.includes(el) && !extra(el) &&
           !EXTRA_NAME.test(m.oldValue || '') && !DISCUSSION_NAME.test(m.oldValue || '') &&
@@ -110,10 +127,11 @@ export class Reading {
       if (m.type === 'childList') {
         const nodes = [...m.addedNodes, ...m.removedNodes];
         if (nodes.every(n => n.nodeType === 1 && n.matches(OWN))) continue;
+        if (this.rule?.include && m.removedNodes.length) this.roots.add(el);
         for (const n of m.removedNodes) {
           if (n.nodeType !== 1 || n.isConnected || !this.full) continue;
           this.viewport.unobserve(n);
-          for (const child of n.querySelectorAll(this.discussions.size ? COMMENT_BLOCK : BLOCK)) this.viewport.unobserve(child);
+          for (const child of n.querySelectorAll(this.discussions.size || this.rule?.include ? COMMENT_BLOCK : BLOCK)) this.viewport.unobserve(child);
         }
         for (const n of m.addedNodes) {
           if (n.nodeType === 1) {
@@ -127,8 +145,8 @@ export class Reading {
           }
         }
       }
-      if (m.type === 'attributes') this.roots.add(el);
-      const block = this.discussions.size && inlineComment(el) ? el : el.closest(BLOCK);
+      if (m.type === 'attributes' || (this.rule?.field && el.matches(this.rule.field.label))) this.roots.add(el);
+      const block = this.discussions.size && inlineComment(el) ? el : closestBlock(el, this.rule);
       if (block) this.dirty.add(block);
     }
     if (this.timer || (!this.roots.size && !this.dirty.size)) return;
@@ -136,6 +154,8 @@ export class Reading {
   }
 
   needsRescan() {
+    if (this.site && this.rule !== ruleFor(this.site, location.pathname)) return true;
+    if (this.rule?.include) return this.roots.size > 0;
     if (!this.regions.length) return true;
     for (const region of this.regions) {
       const discussion = this.discussions.has(region) || region.matches('shreddit-comment-tree');
@@ -215,7 +235,9 @@ export class Reading {
 
   read(el) {
     const manual = this.manual.has(el);
-    return readBlock(el, this.prefs, {manual, discussion:!manual && !!discussionRoot(el, this.discussions)});
+    return readBlock(el, this.prefs, {
+      manual, rule:manual ? null : this.rule, discussion:!manual && !!discussionRoot(el, this.discussions),
+    });
   }
 
   restyle() {
