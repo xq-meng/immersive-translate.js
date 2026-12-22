@@ -2,7 +2,7 @@
 // @name         沉浸式翻译
 // @name:en      Immersive Translate
 // @namespace    urn:duidu:userscript
-// @version      0.18.0
+// @version      0.18.1
 // @description  自动翻译网页正文和评论，默认跳过简繁中文和未标注语言的页面。支持 Google 和 OpenAI 兼容接口。Alt+S 切换正文翻译，Alt+Q 切换当前段落。
 // @homepageURL  https://github.com/xq-meng/immersive-translate.js
 // @updateURL    https://raw.githubusercontent.com/xq-meng/immersive-translate.js/main/immersive-translate.user.js
@@ -401,6 +401,20 @@
     ]
   };
 
+  // src/content/sites/gitlab.js
+  var gitlab = {
+    hosts: ["gitlab.com", "www.gitlab.com"],
+    // Self-managed instances can serve the projects dashboard at their root.
+    meta: 'meta[property="og:site_name" i][content="GitLab" i]',
+    pages: [
+      {
+        path: /^\//,
+        // A project description lives in the same row as the namespace and name.
+        exclude: ".project-row .project-title, .projects-list .project-full-name"
+      }
+    ]
+  };
+
   // src/content/sites/openreview.js
   var notes = {
     exclude: [
@@ -458,10 +472,10 @@
   };
 
   // src/content/sites/index.js
-  var sites = [openreview, arxiv];
+  var sites = [openreview, arxiv, gitlab];
   function siteFor(hostname) {
     const host = hostname.toLowerCase().replace(/\.$/, "");
-    return sites.find((site) => site.hosts.includes(host));
+    return sites.find((site) => site.hosts.includes(host)) ?? sites.find((site) => site.meta && document.head?.querySelector(site.meta));
   }
   function ruleFor(site, pathname) {
     return site?.pages.find((rule) => rule.path.test(pathname));
