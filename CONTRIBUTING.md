@@ -56,7 +56,7 @@ npm test
 | 自动翻译条件、语言和域名归一化、最短词数 | [rules.js](./src/rules.js) |
 | 默认值、存储和旧设置迁移 | [preferences.js](./src/preferences.js)、[options.js](./src/options.js) |
 | 主体区域、通用评论和站点特殊规则 | [regions.js](./src/content/regions.js)、[discussions.js](./src/content/discussions.js)、[reddit.js](./src/content/reddit.js) |
-| 声明式网站适配 | [sites/index.js](./src/content/sites/index.js)、[openreview.js](./src/content/sites/openreview.js)、[arxiv.js](./src/content/sites/arxiv.js) |
+| 声明式网站适配 | [sites/index.js](./src/content/sites/index.js)、[openreview.js](./src/content/sites/openreview.js)、[arxiv.js](./src/content/sites/arxiv.js)、[gitlab.js](./src/content/sites/gitlab.js) |
 | 段落提取、跳过元素、占位符和译文样式 | [structure.js](./src/content/structure.js)、[blocks.js](./src/content/blocks.js)、[render.js](./src/content/render.js) |
 | 批次大小、并发、去重和补译 | [queue.js](./src/translation/queue.js) |
 | 译文缓存和缓存设置 | [translation/cache.js](./src/translation/cache.js)、[settings/cache.js](./src/settings/cache.js) |
@@ -81,6 +81,7 @@ export const example = {
 | 字段 | 匹配方式 |
 | --- | --- |
 | `hosts` | 精确匹配主机名，支持的子域名需分别列出 |
+| `meta` | 可选的页面头部选择器。主机名未匹配时，可通过产品标记识别自建实例。规则和测试样例中避免记录私有域名和仓库路径 |
 | `path` | 对 `location.pathname` 匹配，第一条命中的规则生效。未命中时沿用通用正文和评论识别 |
 | `include` | 可选的正文根元素选择器。指定后只读取这些区域及其下的段落。没有匹配项时等待动态加载，避免将侧栏或加载提示作为正文。可直接选中承载完整段落的 `span` |
 | `exclude` | 跳过匹配元素、子树和段落内的标签。只配置排除项时，保留通用识别 |

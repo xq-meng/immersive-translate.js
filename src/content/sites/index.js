@@ -1,12 +1,14 @@
 import {arxiv} from './arxiv.js';
+import {gitlab} from './gitlab.js';
 import {openreview} from './openreview.js';
 import {BLOCK, EXCLUDED, EXTRA, allowed} from '../structure.js';
 
-const sites = [openreview, arxiv];
+const sites = [openreview, arxiv, gitlab];
 
 export function siteFor(hostname) {
   const host = hostname.toLowerCase().replace(/\.$/, '');
-  return sites.find(site => site.hosts.includes(host));
+  return sites.find(site => site.hosts.includes(host)) ??
+    sites.find(site => site.meta && document.head?.querySelector(site.meta));
 }
 
 export function ruleFor(site, pathname) {

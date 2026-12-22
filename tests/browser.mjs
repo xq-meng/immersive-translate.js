@@ -14,7 +14,7 @@ after(async () => browser?.close());
 // Most existing scenarios start with a manual action. Test the real defaults
 // through loadPage, keeping those manual fixtures explicitly opted out.
 const setup = (t, html, settings, url) => loadPage(t, html, {defaultTranslate:false, ...settings}, url, 'en');
-async function loadPage(t, html, settings = {}, url = 'https://reader.test/article', lang = '') {
+async function loadPage(t, html, settings = {}, url = 'https://reader.test/article', lang = '', head = '') {
   const page = await browser.newPage({ viewport: { width: 1024, height: 760 } });
   const errors = [];
   page.on('pageerror', error => errors.push(error.stack || error.message));
@@ -24,7 +24,7 @@ async function loadPage(t, html, settings = {}, url = 'https://reader.test/artic
   });
   page.setDefaultTimeout(5500);
   await page.route('**/*', route => route.fulfill({
-    contentType: 'text/html; charset=utf-8', body: '<!doctype html><body>' + html + '</body>',
+    contentType: 'text/html; charset=utf-8', body: '<!doctype html>' + head + '<body>' + html + '</body>',
   }));
   await page.goto(url);
   if (lang) await page.evaluate(lang => document.documentElement.lang = lang, lang);
@@ -2158,4 +2158,37 @@ test('site rules cannot match a lookalike host or unrelated path, and preserve o
   assert.deepEqual(await sent(page), []);
   await menuToggle(page);
   await count(page, 1);
+});
+
+const projectRow = (name, description) => `<li class="project-row">
+  <div class="project-details"><div class="flex-wrapper">
+    <div class="project-title"><h2><a href="/example/project">
+      <span class="project-full-name"><span class="namespace-name">Example / Team / </span><span class="project-name">${name}</span></span>
+    </a></h2></div>
+    <div class="description"><p>${description}</p></div>
+  </div></div></li>`;
+
+test('self-managed GitLab skips repository paths in initial and dynamically loaded rows', async t => {
+  const page = await loadPage(t, '<main><ul class="projects-list">' +
+    projectRow('Sample Tools', 'Tools for input / output processing.') + '</ul></main>',
+    {...ai, minParagraphWords:0}, 'https://code.example.test/', 'en',
+    '<head><meta content="GitLab" property="og:site_name"></head>');
+  await count(page, 1);
+  await page.locator('.projects-list').evaluate((list, html) => list.insertAdjacentHTML('beforeend', html),
+    projectRow('Second Project', 'Another useful description.'));
+  await count(page, 2);
+  assert.deepEqual(await sent(page), ['Tools for input / output processing.', 'Another useful description.']);
+  assert.equal(await page.locator('.project-title ' + output).count(), 0);
+  assert.equal(await page.locator('.description ' + output).count(), 2);
+});
+
+test('GitLab project rules leave descriptions, other headings and non-GitLab sites alone', async t => {
+  const html = '<main><h2>Projects / Dashboard</h2><ul class="projects-list">' +
+    projectRow('Sample Tools', 'Project documentation goes here.') + '</ul></main>';
+  const page = await loadPage(t, html, {}, 'https://gitlab.com/dashboard/projects', 'en');
+  await count(page, 2);
+  assert.deepEqual(await sent(page), ['Projects / Dashboard', 'Project documentation goes here.']);
+  const other = await loadPage(t, html, {}, 'https://gitlab.com.example.test/', 'en');
+  await count(other, 3);
+  assert.ok((await sent(other)).includes('Example / Team / Sample Tools'));
 });
