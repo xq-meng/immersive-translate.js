@@ -2,7 +2,7 @@
 // @name         沉浸式翻译
 // @name:en      Immersive Translate
 // @namespace    urn:duidu:userscript
-// @version      0.18.1
+// @version      0.18.2
 // @description  自动翻译网页正文和评论，默认跳过简繁中文和未标注语言的页面。支持 Google 和 OpenAI 兼容接口。Alt+S 切换正文翻译，Alt+Q 切换当前段落。
 // @homepageURL  https://github.com/xq-meng/immersive-translate.js
 // @updateURL    https://raw.githubusercontent.com/xq-meng/immersive-translate.js/main/immersive-translate.user.js
@@ -276,7 +276,8 @@
     OWN,
     "script,style,template,noscript,pre,svg,canvas,iframe,video,audio",
     "form,button,input,select,textarea,label,nav,footer,menu,dialog",
-    '[hidden],[inert],[aria-hidden="true"],[translate="no"],.notranslate,.sr-only,.visually-hidden',
+    // GitHub marks inline code as notranslate. Keep its local placeholder via LITERAL.
+    '[hidden],[inert],[aria-hidden="true"],[translate="no"],.notranslate:not(code),.sr-only,.visually-hidden',
     '[contenteditable]:not([contenteditable="false"]),[role="textbox"]',
     '[role="button"],[role="navigation"],[role="menu"],[role="toolbar"]'
   ].join(",");
@@ -401,6 +402,25 @@
     ]
   };
 
+  // src/content/sites/github.js
+  var github = {
+    hosts: ["github.com", "www.github.com"],
+    pages: [
+      {
+        path: /^\/[^/]+\/[^/]+\/issues\/\d+\/?$/,
+        // GitHub wraps the description in the same layout as the author header.
+        // Select the rendered Markdown separately from timeline events and drafts.
+        include: [
+          'h1:has(> [data-testid="issue-title"])',
+          '[data-testid="issue-body-viewer"]',
+          '.react-issue-comment [data-testid="markdown-body"]'
+        ].join(","),
+        // Keep the issue number next to the original title, above the translation.
+        exclude: '[data-testid="issue-title"] ~ *'
+      }
+    ]
+  };
+
   // src/content/sites/gitlab.js
   var gitlab = {
     hosts: ["gitlab.com", "www.gitlab.com"],
@@ -472,7 +492,7 @@
   };
 
   // src/content/sites/index.js
-  var sites = [openreview, arxiv, gitlab];
+  var sites = [openreview, arxiv, github, gitlab];
   function siteFor(hostname) {
     const host = hostname.toLowerCase().replace(/\.$/, "");
     return sites.find((site) => site.hosts.includes(host)) ?? sites.find((site) => site.meta && document.head?.querySelector(site.meta));
