@@ -56,7 +56,7 @@ npm test
 | 自动翻译条件、语言和域名归一化、最短词数 | [rules.js](./src/rules.js) |
 | 默认值、存储和旧设置迁移 | [preferences.js](./src/preferences.js)、[options.js](./src/options.js) |
 | 主体区域、通用评论和站点特殊规则 | [regions.js](./src/content/regions.js)、[discussions.js](./src/content/discussions.js)、[reddit.js](./src/content/reddit.js) |
-| 声明式网站适配 | [sites/index.js](./src/content/sites/index.js)、[openreview.js](./src/content/sites/openreview.js)、[arxiv.js](./src/content/sites/arxiv.js)、[gitlab.js](./src/content/sites/gitlab.js) |
+| 声明式网站适配 | [sites/index.js](./src/content/sites/index.js)、[openreview.js](./src/content/sites/openreview.js)、[arxiv.js](./src/content/sites/arxiv.js)、[github.js](./src/content/sites/github.js)、[gitlab.js](./src/content/sites/gitlab.js) |
 | 段落提取、跳过元素、占位符和译文样式 | [structure.js](./src/content/structure.js)、[blocks.js](./src/content/blocks.js)、[render.js](./src/content/render.js) |
 | 批次大小、并发、去重和补译 | [queue.js](./src/translation/queue.js) |
 | 译文缓存和缓存设置 | [translation/cache.js](./src/translation/cache.js)、[settings/cache.js](./src/settings/cache.js) |

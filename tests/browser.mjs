@@ -2147,7 +2147,8 @@ test('arXiv search switches between visible abstract variants and excludes the e
 });
 
 test('site rules cannot match a lookalike host or unrelated path, and preserve opt-outs', async t => {
-  for (const url of ['https://arxiv.org.example.test/abs/1','https://arxiv.org/help/abs/1','https://openreview.net/forum-tools']) {
+  for (const url of ['https://arxiv.org.example.test/abs/1','https://arxiv.org/help/abs/1','https://openreview.net/forum-tools',
+    'https://github.com.example.test/team/project/issues/7','https://github.com/team/project/issues/new']) {
     const page = await loadPage(t, '<article><p>Generic article content</p></article>', {}, url, 'en');
     await count(page, 1);
     assert.deepEqual(await sent(page), ['Generic article content']);
@@ -2191,4 +2192,53 @@ test('GitLab project rules leave descriptions, other headings and non-GitLab sit
   const other = await loadPage(t, html, {}, 'https://gitlab.com.example.test/', 'en');
   await count(other, 3);
   assert.ok((await sent(other)).includes('Example / Team / Sample Tools'));
+});
+
+const issueBody = content => `<div data-testid="issue-body" class="react-issue-body">
+  <div class="headerRow"><div class="commentBorder">
+    <div data-testid="issue-body-header-author">Sample Author</div>
+    <div data-testid="issue-body-viewer"><div data-testid="markdown-body" class="markdown-body">
+      <div class="markdown-body safe-html-box">${content}</div>
+    </div></div>
+  </div></div></div>`;
+
+test('GitHub Issues translate the title and description, preserving inline code locally', async t => {
+  const page = await loadPage(t, `<main>
+    <h1><bdi data-testid="issue-title">Missing output files</bdi><span>#42</span></h1>
+    <div data-testid="issue-title-sticky">Duplicate sticky title</div>
+    ${issueBody(`<p><strong>Summary</strong></p>
+      <p>Calling <code class="notranslate">save()</code> fails.</p>
+      <pre class="notranslate"><code>Do not submit this code</code></pre>
+      <ul><li>Run the example</li></ul><p hidden>Hidden information</p>
+      <p class="notranslate">Excluded information</p><p translate="no">Explicit opt out</p>`)}
+    <div data-testid="issue-viewer-metadata-pane">Sidebar text</div>
+    <div data-testid="markdown-body"><p>Unsubmitted preview</p></div>
+  </main>`, ai, 'https://github.com/team/project/issues/42#issue-123', 'en');
+  await count(page, 3);
+  assert.deepEqual(await sent(page), ['Missing output files','Calling ⟦1⟧ fails.','Run the example']);
+  assert.match(await page.locator('p ' + output).innerText(), /Calling save\(\) fails\./);
+  await menuToggle(page);
+  await count(page, 0);
+  assert.equal(await page.locator('h1').textContent(), 'Missing output files#42');
+  assert.equal(await page.locator('p code').textContent(), 'save()');
+});
+
+test('GitHub Issues follow in-page navigation and newly rendered comments without translating timeline events', async t => {
+  const page = await setup(t, '<main><article class="markdown-body"><p>Repository overview</p></article></main>',
+    {}, 'https://github.com/team/project');
+  await menuToggle(page);
+  await count(page, 1);
+  await page.evaluate(body => {
+    history.pushState(null, '', '/team/project/issues/7/');
+    document.querySelector('main').innerHTML = body +
+      '<div data-testid="issue-viewer-comments-container"><ol id="issue-timeline"><li>Added a label</li></ol></div>';
+  }, issueBody('<p>Steps to reproduce</p>'));
+  await page.locator('[data-testid="issue-body-viewer"] ' + output).waitFor();
+  await page.locator('#issue-timeline').evaluate(el => el.insertAdjacentHTML('beforeend', `
+    <li><div class="react-issue-comment"><div data-testid="comment-header">Example Maintainer</div>
+      <div data-testid="markdown-body" class="markdown-body"><p>Try another version.</p></div>
+      <form><div data-testid="markdown-body"><p>Draft comment preview</p></div></form>
+    </div></li>`));
+  await count(page, 2);
+  assert.deepEqual(await sent(page), ['Repository overview','Steps to reproduce','Try another version.']);
 });

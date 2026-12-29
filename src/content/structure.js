@@ -5,7 +5,8 @@ export const LITERAL = 'code,kbd,samp,math,.katex,.MathJax,mjx-container';
 export const SKIP = [
   OWN, 'script,style,template,noscript,pre,svg,canvas,iframe,video,audio',
   'form,button,input,select,textarea,label,nav,footer,menu,dialog',
-  '[hidden],[inert],[aria-hidden="true"],[translate="no"],.notranslate,.sr-only,.visually-hidden',
+  // GitHub marks inline code as notranslate. Keep its local placeholder via LITERAL.
+  '[hidden],[inert],[aria-hidden="true"],[translate="no"],.notranslate:not(code),.sr-only,.visually-hidden',
   '[contenteditable]:not([contenteditable="false"]),[role="textbox"]',
   '[role="button"],[role="navigation"],[role="menu"],[role="toolbar"]',
 ].join(',');
