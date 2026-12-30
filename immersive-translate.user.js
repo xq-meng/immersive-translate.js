@@ -2,7 +2,7 @@
 // @name         沉浸式翻译
 // @name:en      Immersive Translate
 // @namespace    urn:duidu:userscript
-// @version      0.18.2
+// @version      0.18.3
 // @description  自动翻译网页正文和评论，默认跳过简繁中文和未标注语言的页面。支持 Google 和 OpenAI 兼容接口。Alt+S 切换正文翻译，Alt+Q 切换当前段落。
 // @homepageURL  https://github.com/xq-meng/immersive-translate.js
 // @updateURL    https://raw.githubusercontent.com/xq-meng/immersive-translate.js/main/immersive-translate.user.js
@@ -10,7 +10,6 @@
 // @match        https://*/*
 // @match        http://*/*
 // @run-at       document-idle
-// @noframes
 // @sandbox      DOM
 // @grant        GM_xmlhttpRequest
 // @grant        GM_registerMenuCommand
@@ -204,7 +203,8 @@
     return new Set(Array.isArray(values) ? values.map(normalizeDomain).filter(Boolean) : []);
   }
   var Preferences = class {
-    constructor() {
+    constructor(origin = location.origin) {
+      this.origin = origin;
       this.provider = GM_getValue("provider", "google");
       this.api = GM_getValue("api", null);
       this.target = GM_getValue("target", "zh-CN");
@@ -218,7 +218,7 @@
       const initial = ["zh-CN", "zh-TW"];
       const stored = GM_getValue("excludedLanguages", initial);
       this.excludedLanguages = new Set((Array.isArray(stored) ? stored : initial).filter((key) => Object.hasOwn(sourceLanguages, key)));
-      this.hostname = location.hostname.toLowerCase().replace(/\.$/, "");
+      this.hostname = new URL(origin).hostname.toLowerCase().replace(/\.$/, "");
       this.excludedDomains = readDomains();
       this.pageLanguage = normalizeLanguage(document.documentElement.lang);
     }
@@ -227,7 +227,7 @@
     }
     get siteKey() {
       const prefix = this.activeApi ? "auto-api:" + endpoint(this.api.base) + ":" : "auto:";
-      return prefix + location.origin;
+      return prefix + this.origin;
     }
     get blockedBy() {
       return blockedBy(this.hostname, this.excludedDomains);
@@ -491,8 +491,21 @@
     ]
   };
 
+  // src/content/sites/stitch.js
+  var STITCH = "https://stitch.google.com";
+  var DOCS = "https://app-companion-430619.appspot.com";
+  var docsPath = /^\/docs(?:\/|$)/;
+  var stitch = {
+    hosts: [new URL(DOCS).hostname],
+    pages: [{
+      path: docsPath,
+      include: "main[data-pagefind-body]",
+      exclude: ".category-type, .sl-anchor-link, .expressive-code"
+    }]
+  };
+
   // src/content/sites/index.js
-  var sites = [openreview, arxiv, github, gitlab];
+  var sites = [openreview, arxiv, github, gitlab, stitch];
   function siteFor(hostname) {
     const host = hostname.toLowerCase().replace(/\.$/, "");
     return sites.find((site) => site.hosts.includes(host)) ?? sites.find((site) => site.meta && document.head?.querySelector(site.meta));
@@ -1469,7 +1482,12 @@
             this.near.delete(entry.target);
           }
         }
-      }, { rootMargin: "240px 0px " + Math.round(window.innerHeight * 2) + "px 0px" });
+      }, {
+        // An implicit cross-origin root ignores the prefetch margin. In an
+        // embedded document use its own scrolling viewport instead.
+        root: window === window.top ? null : document,
+        rootMargin: "240px 0px " + Math.round(window.innerHeight * 2) + "px 0px"
+      });
       this.changes = new MutationObserver((list) => this.changed(list));
       this.changes.observe(document.documentElement, {
         subtree: true,
@@ -1506,6 +1524,7 @@
       if (full) this.selectContent();
     }
     inContent(el) {
+      if (window !== window.top && !this.rule?.include) return false;
       if (REDDIT && this.postId !== redditPostId()) return false;
       if (this.site && this.rule !== ruleFor(this.site, location.pathname)) return false;
       if (this.rule?.include) return inSiteRegion(el, this.rule);
@@ -2461,12 +2480,97 @@
     };
   }
 
+  // src/stitch.js
+  var HELLO = "immersive:stitch-docs";
+  var COMMAND = "stitch:command";
+  var STATUS = "stitch:status";
+  function connectDocument(start2) {
+    if (location.origin !== DOCS || !docsPath.test(location.pathname) || !document.querySelector("main[data-pagefind-body]")) return;
+    if (parent !== top) {
+      try {
+        if (parent.parent !== top || parent.location.origin !== DOCS || !docsPath.test(parent.location.pathname)) return;
+      } catch {
+        return;
+      }
+    }
+    const ancestors = location.ancestorOrigins;
+    if (ancestors?.length && ancestors[ancestors.length - 1] !== STITCH) return;
+    const id = crypto.randomUUID();
+    let receive, timer, pending2, previous;
+    function report(enabled, manual, status) {
+      pending2 = { id, enabled, manual, status };
+      if (!timer) timer = setTimeout(() => {
+        timer = null;
+        const text = JSON.stringify(pending2);
+        if (text === previous) return;
+        previous = text;
+        GM_setValue(STATUS, pending2);
+      }, 60);
+    }
+    GM_addValueChangeListener(COMMAND, (_key, _old, message) => {
+      if (message?.id !== id || !docsPath.test(location.pathname)) return;
+      if (!receive && message.action === "connect") {
+        clearInterval(repeat);
+        receive = start2({ report, initial: message });
+      } else if (receive) receive(message);
+    });
+    const announce = () => top.postMessage({ type: HELLO, id }, STITCH);
+    const repeat = setInterval(announce, 500);
+    setTimeout(() => clearInterval(repeat), 15e3);
+    announce();
+  }
+  function stitchHost(prefs, update) {
+    let id, sequence = 0, manual = null, enabled = false;
+    let status = { text: "等待 Stitch 文档加载", failure: "" };
+    function send(action, key) {
+      if (id) GM_setValue(COMMAND, { id, sequence: ++sequence, action, key, manual, allowAuto: shouldTranslate(prefs) });
+    }
+    window.addEventListener("message", (event) => {
+      if (!event.isTrusted || event.origin !== DOCS || event.source?.top !== window || event.data?.type !== HELLO || !docsPath.test(location.pathname) || typeof event.data.id !== "string" || !/^[a-f0-9-]{36}$/.test(event.data.id)) return;
+      id = event.data.id;
+      send("connect");
+    });
+    GM_addValueChangeListener(STATUS, (_key, _old, next) => {
+      if (!id || next?.id !== id) return;
+      enabled = next.enabled;
+      manual = next.manual;
+      status = next.status;
+      update();
+    });
+    return {
+      get enabled() {
+        return enabled;
+      },
+      toggle() {
+        manual = enabled = !enabled;
+        send("toggle");
+        update();
+      },
+      toggleHovered() {
+        send("hover");
+      },
+      refresh() {
+        send("sync");
+      },
+      actions: {
+        status: () => status,
+        retry: () => send("retry"),
+        changed: (key) => send("sync", key),
+        automation: (resume) => send("sync", resume ? "resume" : "automation"),
+        switchProvider(next, config) {
+          if (prefs.setProvider(next, config)) send("sync", "provider");
+        }
+      }
+    };
+  }
+
   // src/main.js
-  function start() {
-    if (window.top !== window.self || !document.body || document.contentType !== "text/html") return;
-    const prefs = new Preferences();
+  function start(frame) {
+    const prefs = new Preferences(frame ? STITCH : location.origin);
+    const host = !frame && location.origin === STITCH && docsPath.test(location.pathname) ? stitchHost(prefs, updateUI) : null;
     let session = null;
-    let automatic = true;
+    let automatic = frame?.initial.manual == null;
+    let allowAuto = frame?.initial.allowAuto ?? true;
     let toggleMenuId, toggleMenuLabel, painting = false;
     function createReading(full) {
       const service = prefs.activeApi ? openAI(prefs.activeApi) : google;
@@ -2486,7 +2590,8 @@
       syncSettings();
     }
     function applyAutomatic(restart = false) {
-      const enabled = shouldTranslate(prefs);
+      if (host) return host.refresh();
+      const enabled = allowAuto && shouldTranslate(prefs) && !(frame && blockedBy(location.hostname, prefs.excludedDomains));
       if (restart || enabled !== !!session) setPage(enabled);
     }
     function changeAutomation(resume) {
@@ -2513,12 +2618,15 @@
     function switchProvider(next, config) {
       const previousKey = prefs.api?.key;
       if (!prefs.setProvider(next, config)) return;
+      providerChanged(previousKey);
+    }
+    function providerChanged(previousKey) {
       if (previousKey !== prefs.api?.key) clearMemory();
       if (automatic) applyAutomatic(true);
       else restartReading();
       updateUI();
     }
-    const actions = {
+    const actions = host?.actions ?? {
       switchProvider,
       automation: changeAutomation,
       retry: () => session?.retry(),
@@ -2540,8 +2648,8 @@
       }
     };
     function updateUI() {
-      const label = session ? "恢复原文" : "翻译正文";
-      if (label !== toggleMenuLabel) {
+      const label = (host ? host.enabled : session) ? "恢复原文" : "翻译正文";
+      if (!frame && label !== toggleMenuLabel) {
         toggleMenuId = GM_registerMenuCommand(label, togglePage, toggleMenuId == null ? void 0 : { id: toggleMenuId });
         toggleMenuLabel = label;
       }
@@ -2550,34 +2658,65 @@
       queueMicrotask(() => {
         painting = false;
         paintProgress(session);
-        reportStatus(actions.status);
+        if (frame) frame.report(!!session, automatic ? null : !!session?.full, actions.status());
+        else reportStatus(actions.status);
       });
     }
     const togglePage = () => {
+      if (host) return host.toggle();
       automatic = false;
       setPage(!session);
     };
+    function toggleHovered() {
+      const hovered = document.querySelectorAll(":hover");
+      const el = hovered[hovered.length - 1];
+      toggleParagraph(el?.closest("[data-duidu-text]")?.parentElement || el);
+    }
     document.addEventListener("keydown", (e) => {
       if (!e.isTrusted || e.isComposing || e.repeat || e.defaultPrevented || e.target.closest?.("[data-duidu-ui]")) return;
       if (!e.altKey || e.ctrlKey || e.metaKey || e.shiftKey || !["KeyS", "KeyQ"].includes(e.code)) return;
       if (e.target.isContentEditable || e.target.closest?.('input,textarea,select,[role="textbox"]')) return;
       e.preventDefault();
       if (e.code === "KeyS") togglePage();
-      else {
-        const hovered = document.querySelectorAll(":hover");
-        const el = hovered[hovered.length - 1];
-        toggleParagraph(el?.closest("[data-duidu-text]")?.parentElement || el);
-      }
+      else if (host) host.toggleHovered();
+      else toggleHovered();
     }, true);
     new MutationObserver(recheckLanguage).observe(document.documentElement, { attributeFilter: ["lang"] });
     watchCache(syncSettings);
-    applyAutomatic();
+    if (automatic) applyAutomatic();
+    else setPage(frame.initial.manual);
     updateUI();
+    if (frame) return (message) => {
+      if (message.action === "toggle") {
+        automatic = false;
+        return setPage(message.manual);
+      }
+      if (message.action === "retry") return actions.retry();
+      if (message.action === "hover") return toggleHovered();
+      if (message.action !== "sync") return;
+      allowAuto = message.allowAuto;
+      const saved = new Preferences(STITCH);
+      if (message.key === "provider") {
+        const previousKey = prefs.api?.key;
+        Object.assign(prefs, saved);
+        providerChanged(previousKey);
+      } else if (!message.key || ["resume", "automation"].includes(message.key)) {
+        prefs.excludedDomains = saved.excludedDomains;
+        prefs.excludedLanguages = saved.excludedLanguages;
+        changeAutomation(message.key === "resume");
+      } else {
+        prefs[message.key] = saved[message.key];
+        actions.changed(message.key);
+      }
+    };
     GM_registerMenuCommand("打开设置", () => {
       prefs.excludedDomains = readDomains();
       if (automatic) applyAutomatic();
       openSettings(prefs, actions);
     });
   }
-  start();
+  if (document.body && document.contentType === "text/html") {
+    if (window === window.top) start();
+    else connectDocument(start);
+  }
 })();
