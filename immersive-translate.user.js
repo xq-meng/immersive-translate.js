@@ -2,7 +2,7 @@
 // @name         沉浸式翻译
 // @name:en      Immersive Translate
 // @namespace    urn:duidu:userscript
-// @version      0.18.3
+// @version      0.19.0
 // @description  自动翻译网页正文和评论，默认跳过简繁中文和未标注语言的页面。支持 Google 和 OpenAI 兼容接口。Alt+S 切换正文翻译，Alt+Q 切换当前段落。
 // @homepageURL  https://github.com/xq-meng/immersive-translate.js
 // @updateURL    https://raw.githubusercontent.com/xq-meng/immersive-translate.js/main/immersive-translate.user.js
@@ -226,8 +226,11 @@
       return this.provider === "openai" ? this.api : null;
     }
     get siteKey() {
+      return this.siteKeyFor(this.origin);
+    }
+    siteKeyFor(origin) {
       const prefix = this.activeApi ? "auto-api:" + endpoint(this.api.base) + ":" : "auto:";
-      return prefix + this.origin;
+      return prefix + origin;
     }
     get blockedBy() {
       return blockedBy(this.hostname, this.excludedDomains);
@@ -1524,7 +1527,7 @@
       if (full) this.selectContent();
     }
     inContent(el) {
-      if (window !== window.top && !this.rule?.include) return false;
+      if (window !== window.top && this.site === stitch && !this.rule) return false;
       if (REDDIT && this.postId !== redditPostId()) return false;
       if (this.site && this.rule !== ruleFor(this.site, location.pathname)) return false;
       if (this.rule?.include) return inSiteRegion(el, this.rule);
@@ -2480,64 +2483,225 @@
     };
   }
 
-  // src/stitch.js
-  var HELLO = "immersive:stitch-docs";
-  var COMMAND = "stitch:command";
-  var STATUS = "stitch:status";
+  // src/content/frames.js
+  var widgets = /(?:^|[\W_])(?:ads?|adserver|advert(?:isement)?|sponsored|banner|captcha|recaptcha|auth|login|sign[-_]?in|checkout|payment|player|video|chat|widget|editor|toolbar)(?:$|[\W_])|广告|登录|验证码|支付|播放器|编辑器/i;
+  var editor = 'input[type="password"],input[autocomplete^="cc-"],[contenteditable]:not([contenteditable="false"]),[role="textbox"],textarea,.monaco-editor,.cm-editor';
+  var landmarks = LANDMARK + ",[data-pagefind-body]";
+  function hasDocument(doc) {
+    const body = doc.body;
+    if (!body) return false;
+    let count = 0, size = 0;
+    for (const p of body.querySelectorAll("p,blockquote:not(:has(p))")) {
+      if (!visible(p) || !allowed(p, body) || p.closest("header,a")) continue;
+      const n = proseSize(p);
+      if (n < 20) continue;
+      size += n;
+      count++;
+      if (size >= 120 || count >= 2 && size >= 65) return true;
+      const root = p.closest(landmarks);
+      if (root && n >= 35 && root.querySelector('h1,h2,[role="heading"]')) return true;
+    }
+    return [...body.querySelectorAll(PROSE)].some((el) => visible(el) && allowed(el, body) && proseSize(el) >= 180);
+  }
+  function isWidget(frame, url) {
+    return !frame.parentElement || !allowed(frame.parentElement, frame.ownerDocument.body) || extra(frame) || frame.matches('[hidden],[inert],[aria-hidden="true"],[translate="no"],.notranslate,[srcdoc]') || widgets.test([frame.name, frame.title, frame.id, frame.className, url.hostname, url.pathname].join(" "));
+  }
+  function mainFrame(doc) {
+    const frames = doc.getElementsByTagName("iframe");
+    if (!frames.length) return;
+    const view = doc.defaultView;
+    const { innerWidth: w, innerHeight: h } = view;
+    const stitch2 = view.location.origin === STITCH && docsPath.test(view.location.pathname);
+    let best, area = 0;
+    for (const frame of frames) {
+      if (!frame.src || !frame.contentWindow || !visible(frame)) continue;
+      const rect = frame.getBoundingClientRect();
+      const left = Math.max(0, rect.left), top2 = Math.max(0, rect.top);
+      const width = Math.min(w, rect.right) - left, height = Math.min(h, rect.bottom) - top2;
+      const size = width * height;
+      if (width < w * 0.5 || height < h * 0.4 || size < w * h * 0.32 || size <= area) continue;
+      let url;
+      try {
+        url = new URL(frame.src);
+      } catch {
+        continue;
+      }
+      if (!/^https?:$/.test(url.protocol) || isWidget(frame, url)) continue;
+      if (stitch2 && (url.origin !== DOCS || !docsPath.test(url.pathname))) continue;
+      if (doc.elementFromPoint(left + width / 2, top2 + height / 2) !== frame) continue;
+      best = { element: frame, origin: url.origin };
+      area = size;
+    }
+    if (best && !hasDocument(doc)) return best;
+  }
+  function readableFrame(outerOrigin) {
+    if (location.origin === DOCS || outerOrigin === STITCH) {
+      return outerOrigin === STITCH && location.origin === DOCS && docsPath.test(location.pathname) && !!document.querySelector("main[data-pagefind-body]");
+    }
+    if (document.designMode === "on" || widgets.test(location.pathname) || [...document.querySelectorAll(editor)].some(visible)) return false;
+    return hasDocument(document);
+  }
+
+  // src/frames.js
+  var PROBE = "immersive:document-probe";
+  var HELLO = "immersive:document-ready";
+  var COMMAND = "frame:command";
+  var STATUS = "frame:status";
+  var token = () => crypto.getRandomValues(new Uint32Array(4)).join("-");
+  function watchLayout(check, watchScroll = false) {
+    let timer;
+    const schedule = () => {
+      if (!timer) timer = setTimeout(() => {
+        timer = null;
+        check();
+      }, 160);
+    };
+    const observer = new MutationObserver((changes) => {
+      for (const change of changes) {
+        if (change.target.nodeType === 1 && change.target.closest(OWN)) continue;
+        if (change.type === "childList" && [...change.addedNodes, ...change.removedNodes].every((n) => n.nodeType === 1 && n.matches(OWN))) continue;
+        schedule();
+        break;
+      }
+    });
+    observer.observe(document.body, {
+      childList: true,
+      subtree: true,
+      characterData: true,
+      attributes: true,
+      attributeFilter: ["hidden", "aria-hidden", "class", "style", "src", "contenteditable", "translate"]
+    });
+    window.addEventListener("resize", schedule);
+    if (watchScroll) window.addEventListener("scroll", schedule, true);
+    return () => {
+      clearTimeout(timer);
+      observer.disconnect();
+      window.removeEventListener("resize", schedule);
+      if (watchScroll) window.removeEventListener("scroll", schedule, true);
+    };
+  }
   function connectDocument(start2) {
-    if (location.origin !== DOCS || !docsPath.test(location.pathname) || !document.querySelector("main[data-pagefind-body]")) return;
+    if (typeof GM_addValueChangeListener !== "function" || window.origin === "null") return;
     if (parent !== top) {
       try {
-        if (parent.parent !== top || parent.location.origin !== DOCS || !docsPath.test(parent.location.pathname)) return;
+        if (parent.parent !== top || parent.location.origin !== location.origin) return;
       } catch {
         return;
       }
     }
-    const ancestors = location.ancestorOrigins;
-    if (ancestors?.length && ancestors[ancestors.length - 1] !== STITCH) return;
-    const id = crypto.randomUUID();
-    let receive, timer, pending2, previous;
+    let challenge, origin, id, receive, timer, pending2, previous, listening, stopWatching;
+    const channel = { connected: false, report };
     function report(enabled, manual, status) {
+      if (!channel.connected) return;
       pending2 = { id, enabled, manual, status };
       if (!timer) timer = setTimeout(() => {
         timer = null;
         const text = JSON.stringify(pending2);
-        if (text === previous) return;
+        if (text === previous || !channel.connected) return;
         previous = text;
         GM_setValue(STATUS, pending2);
       }, 60);
     }
-    GM_addValueChangeListener(COMMAND, (_key, _old, message) => {
-      if (message?.id !== id || !docsPath.test(location.pathname)) return;
-      if (!receive && message.action === "connect") {
-        clearInterval(repeat);
-        receive = start2({ report, initial: message });
-      } else if (receive) receive(message);
+    function stop() {
+      if (!id) return;
+      const old = id;
+      id = null;
+      clearTimeout(timer);
+      timer = null;
+      channel.connected = false;
+      receive?.({ action: "disconnect" });
+      GM_setValue(STATUS, { id: old, detached: true });
+    }
+    function check() {
+      if (!challenge) return;
+      if (parent !== top && mainFrame(parent.document)?.element !== window.frameElement || !readableFrame(origin)) return stop();
+      if (!id) {
+        id = token();
+        GM_setValue(STATUS, { id, ready: challenge });
+      }
+    }
+    function command(_key, _old, message) {
+      if (!id || message?.id !== id) return;
+      if (message.action === "disconnect") {
+        challenge = null;
+        stopWatching?.();
+        stopWatching = null;
+        stop();
+      } else if (message.action === "connect") {
+        channel.connected = true;
+        channel.origin = origin;
+        channel.initial = message;
+        if (receive) receive(message);
+        else receive = start2(channel);
+      } else if (channel.connected) receive(message);
+    }
+    window.addEventListener("message", (event) => {
+      if (!event.isTrusted || event.source !== top || !/^https?:\/\//.test(event.origin) || event.data?.type !== PROBE || channel.connected || typeof event.data.challenge !== "string" || !/^\d{1,10}(-\d{1,10}){3}$/.test(event.data.challenge)) return;
+      if (!listening) {
+        GM_addValueChangeListener(COMMAND, command);
+        listening = true;
+      }
+      stopWatching ??= watchLayout(check);
+      origin = event.origin;
+      challenge = event.data.challenge;
+      id = null;
+      check();
     });
-    const announce = () => top.postMessage({ type: HELLO, id }, STITCH);
-    const repeat = setInterval(announce, 500);
-    setTimeout(() => clearInterval(repeat), 15e3);
-    announce();
+    top.postMessage(HELLO, "*");
   }
-  function stitchHost(prefs, update) {
-    let id, sequence = 0, manual = null, enabled = false;
-    let status = { text: "等待 Stitch 文档加载", failure: "" };
+  function observeFrames(prefs, attach, detach, update) {
+    if (typeof GM_addValueChangeListener !== "function") return;
+    let candidate, challenge, id, stopWatching, listening;
+    let sequence = 0, manual = null, enabled = false;
+    let status = { text: "正在识别文档", failure: "" };
     function send(action, key) {
       if (id) GM_setValue(COMMAND, { id, sequence: ++sequence, action, key, manual, allowAuto: shouldTranslate(prefs) });
     }
-    window.addEventListener("message", (event) => {
-      if (!event.isTrusted || event.origin !== DOCS || event.source?.top !== window || event.data?.type !== HELLO || !docsPath.test(location.pathname) || typeof event.data.id !== "string" || !/^[a-f0-9-]{36}$/.test(event.data.id)) return;
-      id = event.data.id;
-      send("connect");
-    });
-    GM_addValueChangeListener(STATUS, (_key, _old, next) => {
-      if (!id || next?.id !== id) return;
-      enabled = next.enabled;
-      manual = next.manual;
-      status = next.status;
-      update();
-    });
-    return {
+    function release() {
+      if (!id) return;
+      send("disconnect");
+      id = null;
+      detach(manual === false ? false : null);
+    }
+    function inspect(retry = false) {
+      const next = mainFrame(document);
+      if (!document.getElementsByTagName("iframe").length) {
+        stopWatching?.();
+        stopWatching = null;
+      } else if (!stopWatching) {
+        stopWatching = watchLayout(inspect, true);
+      }
+      if (next?.element === candidate?.element && next?.origin === candidate?.origin && (!retry || !next)) return;
+      release();
+      candidate = next;
+      challenge = null;
+      if (!next) return;
+      if (!listening) {
+        GM_addValueChangeListener(STATUS, onStatus);
+        listening = true;
+      }
+      challenge = token();
+      const message = { type: PROBE, challenge };
+      const target = next.element.contentWindow;
+      target.postMessage(message, next.origin);
+      for (let i = 0; i < Math.min(target.length, 8); i++) target[i].postMessage(message, next.origin);
+    }
+    function onStatus(_key, _old, next) {
+      if (challenge && next?.ready === challenge && !id && candidate.element.isConnected && mainFrame(document)?.element === candidate.element) {
+        id = next.id;
+        manual = attach(host);
+        enabled = manual ?? shouldTranslate(prefs);
+        send("connect");
+        update();
+      } else if (id && next?.id === id) {
+        if (next.detached) return release();
+        enabled = next.enabled;
+        manual = next.manual;
+        status = next.status;
+        update();
+      }
+    }
+    const host = {
       get enabled() {
         return enabled;
       },
@@ -2562,12 +2726,21 @@
         }
       }
     };
+    window.addEventListener("message", (event) => {
+      if (!event.isTrusted || event.data !== HELLO || event.source?.top !== window || event.source === window) return;
+      const target = candidate?.element.contentWindow;
+      inspect(!id || target === event.source || target === event.source.parent);
+    });
+    document.addEventListener("load", (event) => {
+      if (event.target instanceof HTMLIFrameElement) inspect(!id);
+    }, true);
+    inspect();
   }
 
   // src/main.js
   function start(frame) {
-    const prefs = new Preferences(frame ? STITCH : location.origin);
-    const host = !frame && location.origin === STITCH && docsPath.test(location.pathname) ? stitchHost(prefs, updateUI) : null;
+    const prefs = new Preferences(frame?.origin);
+    let host;
     let session = null;
     let automatic = frame?.initial.manual == null;
     let allowAuto = frame?.initial.allowAuto ?? true;
@@ -2591,7 +2764,9 @@
     }
     function applyAutomatic(restart = false) {
       if (host) return host.refresh();
-      const enabled = allowAuto && shouldTranslate(prefs) && !(frame && blockedBy(location.hostname, prefs.excludedDomains));
+      if (frame && !frame.connected) return;
+      const blocked = frame && (blockedBy(location.hostname, prefs.excludedDomains) || GM_getValue(prefs.siteKeyFor(location.origin), null) === false);
+      const enabled = allowAuto && shouldTranslate(prefs) && !blocked;
       if (restart || enabled !== !!session) setPage(enabled);
     }
     function changeAutomation(resume) {
@@ -2626,7 +2801,7 @@
       else restartReading();
       updateUI();
     }
-    const actions = host?.actions ?? {
+    const local = {
       switchProvider,
       automation: changeAutomation,
       retry: () => session?.retry(),
@@ -2647,6 +2822,7 @@
         }
       }
     };
+    const actions = Object.fromEntries(Object.keys(local).map((key) => [key, (...args) => (host?.actions ?? local)[key](...args)]));
     function updateUI() {
       const label = (host ? host.enabled : session) ? "恢复原文" : "翻译正文";
       if (!frame && label !== toggleMenuLabel) {
@@ -2673,6 +2849,7 @@
       toggleParagraph(el?.closest("[data-duidu-text]")?.parentElement || el);
     }
     document.addEventListener("keydown", (e) => {
+      if (frame && !frame.connected) return;
       if (!e.isTrusted || e.isComposing || e.repeat || e.defaultPrevented || e.target.closest?.("[data-duidu-ui]")) return;
       if (!e.altKey || e.ctrlKey || e.metaKey || e.shiftKey || !["KeyS", "KeyQ"].includes(e.code)) return;
       if (e.target.isContentEditable || e.target.closest?.('input,textarea,select,[role="textbox"]')) return;
@@ -2687,6 +2864,14 @@
     else setPage(frame.initial.manual);
     updateUI();
     if (frame) return (message) => {
+      if (message.action === "disconnect") return setPage(false);
+      if (message.action === "connect") {
+        Object.assign(prefs, new Preferences(frame.origin));
+        automatic = message.manual == null;
+        allowAuto = message.allowAuto;
+        if (automatic) return applyAutomatic(true);
+        return setPage(message.manual);
+      }
       if (message.action === "toggle") {
         automatic = false;
         return setPage(message.manual);
@@ -2695,7 +2880,7 @@
       if (message.action === "hover") return toggleHovered();
       if (message.action !== "sync") return;
       allowAuto = message.allowAuto;
-      const saved = new Preferences(STITCH);
+      const saved = new Preferences(frame.origin);
       if (message.key === "provider") {
         const previousKey = prefs.api?.key;
         Object.assign(prefs, saved);
@@ -2709,6 +2894,18 @@
         actions.changed(message.key);
       }
     };
+    observeFrames(prefs, (controller) => {
+      const manual = automatic ? null : !!session?.full;
+      host = controller;
+      setPage(false);
+      return manual;
+    }, (manual) => {
+      host = null;
+      automatic = manual == null;
+      if (automatic) applyAutomatic();
+      else setPage(manual);
+      updateUI();
+    }, updateUI);
     GM_registerMenuCommand("打开设置", () => {
       prefs.excludedDomains = readDomains();
       if (automatic) applyAutomatic();
