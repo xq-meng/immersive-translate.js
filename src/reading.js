@@ -3,6 +3,7 @@ import {needsTranslation} from './rules.js';
 import {readBlock, unchanged} from './content/blocks.js';
 import {render, styleTranslation} from './content/render.js';
 import {mainRegions} from './content/regions.js';
+import {stitch} from './content/sites/stitch.js';
 import {siteFor, ruleFor, siteExcluded, siteRegions, inSiteRegion, closestBlock} from './content/sites/index.js';
 import {REDDIT, COMMENT_BODY, redditPostId, redditCommentAllowed} from './content/reddit.js';
 import {discussionRoot, discussionText, inlineComment, findDiscussions} from './content/discussions.js';
@@ -67,7 +68,7 @@ export class Reading {
   }
 
   inContent(el) {
-    if (window !== window.top && !this.rule?.include) return false;
+    if (window !== window.top && this.site === stitch && !this.rule) return false;
     if (REDDIT && this.postId !== redditPostId()) return false;
     if (this.site && this.rule !== ruleFor(this.site, location.pathname)) return false;
     if (this.rule?.include) return inSiteRegion(el, this.rule);

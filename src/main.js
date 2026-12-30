@@ -9,13 +9,11 @@ import {clearMemory, watchCache} from './translation/cache.js';
 import {Reading} from './reading.js';
 import {paintProgress, removeProgress, readingStatus} from './progress.js';
 import {openSettings, reportStatus, syncSettings} from './settings/bridge.js';
-import {STITCH, docsPath} from './content/sites/stitch.js';
-import {connectDocument, stitchHost} from './stitch.js';
+import {connectDocument, observeFrames} from './frames.js';
 
 function start(frame) {
-  const prefs = new Preferences(frame ? STITCH : location.origin);
-  const host = !frame && location.origin === STITCH && docsPath.test(location.pathname)
-    ? stitchHost(prefs, updateUI) : null;
+  const prefs = new Preferences(frame?.origin);
+  let host;
   let session = null;
   let automatic = frame?.initial.manual == null;
   let allowAuto = frame?.initial.allowAuto ?? true;
@@ -43,7 +41,10 @@ function start(frame) {
 
   function applyAutomatic(restart = false) {
     if (host) return host.refresh();
-    const enabled = allowAuto && shouldTranslate(prefs) && !(frame && blockedBy(location.hostname, prefs.excludedDomains));
+    if (frame && !frame.connected) return;
+    const blocked = frame && (blockedBy(location.hostname, prefs.excludedDomains) ||
+      GM_getValue(prefs.siteKeyFor(location.origin), null) === false);
+    const enabled = allowAuto && shouldTranslate(prefs) && !blocked;
     if (restart || enabled !== !!session) setPage(enabled);
   }
 
@@ -85,7 +86,7 @@ function start(frame) {
     updateUI();
   }
 
-  const actions = host?.actions ?? {
+  const local = {
     switchProvider,
     automation: changeAutomation,
     retry: () => session?.retry(),
@@ -101,6 +102,9 @@ function start(frame) {
       }
     },
   };
+  // Settings tabs can stay open while a late iframe replaces the reader.
+  const actions = Object.fromEntries(Object.keys(local).map(key =>
+    [key, (...args) => (host?.actions ?? local)[key](...args)]));
 
   function updateUI() {
     // Reuse the same command so its position stays fixed while translating.
@@ -130,6 +134,7 @@ function start(frame) {
     toggleParagraph(el?.closest('[data-duidu-text]')?.parentElement || el);
   }
   document.addEventListener('keydown', e => {
+    if (frame && !frame.connected) return;
     if (!e.isTrusted || e.isComposing || e.repeat || e.defaultPrevented || e.target.closest?.('[data-duidu-ui]')) return;
     if (!e.altKey || e.ctrlKey || e.metaKey || e.shiftKey || !['KeyS', 'KeyQ'].includes(e.code)) return;
     if (e.target.isContentEditable || e.target.closest?.('input,textarea,select,[role="textbox"]')) return;
@@ -145,6 +150,14 @@ function start(frame) {
   else setPage(frame.initial.manual);
   updateUI();
   if (frame) return message => {
+    if (message.action === 'disconnect') return setPage(false);
+    if (message.action === 'connect') {
+      Object.assign(prefs, new Preferences(frame.origin));
+      automatic = message.manual == null;
+      allowAuto = message.allowAuto;
+      if (automatic) return applyAutomatic(true);
+      return setPage(message.manual);
+    }
     if (message.action === 'toggle') {
       automatic = false;
       return setPage(message.manual);
@@ -153,7 +166,7 @@ function start(frame) {
     if (message.action === 'hover') return toggleHovered();
     if (message.action !== 'sync') return;
     allowAuto = message.allowAuto;
-    const saved = new Preferences(STITCH);
+    const saved = new Preferences(frame.origin);
     if (message.key === 'provider') {
       const previousKey = prefs.api?.key;
       Object.assign(prefs, saved);
@@ -167,6 +180,18 @@ function start(frame) {
       actions.changed(message.key);
     }
   };
+  observeFrames(prefs, controller => {
+    const manual = automatic ? null : !!session?.full;
+    host = controller;
+    setPage(false);
+    return manual;
+  }, manual => {
+    host = null;
+    automatic = manual == null;
+    if (automatic) applyAutomatic();
+    else setPage(manual);
+    updateUI();
+  }, updateUI);
   GM_registerMenuCommand('打开设置', () => {
     prefs.excludedDomains = readDomains();
     if (automatic) applyAutomatic();

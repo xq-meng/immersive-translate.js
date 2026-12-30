@@ -48,9 +48,13 @@ export class Preferences {
   }
 
   get siteKey() {
+    return this.siteKeyFor(this.origin);
+  }
+
+  siteKeyFor(origin) {
     // The origin's opt-in applies only to the selected service and endpoint.
     const prefix = this.activeApi ? 'auto-api:' + endpoint(this.api.base) + ':' : 'auto:';
-    return prefix + this.origin;
+    return prefix + origin;
   }
 
   get blockedBy() {

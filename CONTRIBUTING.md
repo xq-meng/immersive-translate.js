@@ -57,7 +57,7 @@ npm test
 | 默认值、存储和旧设置迁移 | [preferences.js](./src/preferences.js)、[options.js](./src/options.js) |
 | 主体区域、通用评论和站点特殊规则 | [regions.js](./src/content/regions.js)、[discussions.js](./src/content/discussions.js)、[reddit.js](./src/content/reddit.js) |
 | 声明式网站适配 | [sites/index.js](./src/content/sites/index.js)、[openreview.js](./src/content/sites/openreview.js)、[arxiv.js](./src/content/sites/arxiv.js)、[github.js](./src/content/sites/github.js)、[gitlab.js](./src/content/sites/gitlab.js)、[stitch.js](./src/content/sites/stitch.js) |
-| Stitch 内嵌文档和外层菜单的通信 | [stitch.js](./src/stitch.js) |
+| 内嵌正文识别、文档和外层菜单的通信 | [content/frames.js](./src/content/frames.js)、[frames.js](./src/frames.js) |
 | 段落提取、跳过元素、占位符和译文样式 | [structure.js](./src/content/structure.js)、[blocks.js](./src/content/blocks.js)、[render.js](./src/content/render.js) |
 | 批次大小、并发、去重和补译 | [queue.js](./src/translation/queue.js) |
 | 译文缓存和缓存设置 | [translation/cache.js](./src/translation/cache.js)、[settings/cache.js](./src/settings/cache.js) |
@@ -91,7 +91,7 @@ export const example = {
 
 优先选择稳定的语义类名和结构，避开构建生成的随机类名。正则表达式不要使用带状态的 `g` 或 `y` 标记。通用的表单、导航、隐藏元素和可编辑内容过滤继续生效。涉及帖子 ID 等动态关联的逻辑可参考 Reddit 的专用实现。
 
-Stitch 文档位于跨域 iframe 中，因此元数据不再声明 `@noframes`。入口只允许符合来源、文档路径与正文标记的 Stitch 内嵌页连接外层页面。网页消息只用于向指定来源报告随机文档 ID。命令和进度摘要通过油猴的两个固定存储键传递，每个文档只处理匹配自身 ID 的命令。正文、译文和 API 配置不经这两个键传递。其他 iframe 在读取偏好或注册菜单前退出。
+内嵌文档需要脚本在内外两层运行，请保留元数据中省略 `@noframes` 的做法。外层只选择一个足够大、可见且未被遮盖的 iframe，内层负责验证正文。网页消息仅用于通知加载和交换随机识别码。文档的私有 ID、命令和进度摘要通过油猴的两个固定存储键传递。正文、译文、网址和 API 配置不经这两个键传递。只有外层注册菜单，内外层的语言和域名排除规则都应生效。相关测试用例见 `framePage`。
 
 在 `tests/browser.mjs` 中用虚构文本复现网页结构，同时断言翻译请求中应该出现和应该跳过的文字。覆盖展开、收起、站内跳转或延迟加载等相关操作。OpenReview 可参考 [ForumNote](https://github.com/openreview/openreview-web/blob/0a5580a786ac8e8d5dbaa9331f042a133636f062/components/forum/ForumNote.js)、[ForumReply](https://github.com/openreview/openreview-web/blob/0a5580a786ac8e8d5dbaa9331f042a133636f062/components/forum/ForumReply.js) 和 [NoteContent](https://github.com/openreview/openreview-web/blob/0a5580a786ac8e8d5dbaa9331f042a133636f062/components/NoteContent.js)。
 

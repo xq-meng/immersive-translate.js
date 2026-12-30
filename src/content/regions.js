@@ -3,7 +3,7 @@ import {discussionRoot} from './discussions.js';
 import {redditRegions} from './reddit.js';
 
 // Score original, non-link prose only. Injected translations must never affect selection.
-function proseSize(el) {
+export function proseSize(el) {
   const walker = document.createTreeWalker(el, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT, {
     acceptNode(node) {
       if (node.nodeType === Node.TEXT_NODE) return NodeFilter.FILTER_ACCEPT;

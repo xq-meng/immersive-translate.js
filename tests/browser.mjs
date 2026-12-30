@@ -2255,7 +2255,6 @@ test('GitHub Issues follow in-page navigation and newly rendered comments withou
 const stitchUrl = 'https://stitch.google.com/docs/mcp/setup';
 const companionUrl = 'https://app-companion-430619.appspot.com/docs/mcp/setup';
 async function stitchPage(t, settings, {url = stitchUrl, childFirst = false} = {}) {
-  const page = await testPage(t);
   const docs = companionUrl + '/index.html';
   const embed = src => `<iframe width="700" height="480" src="${src}"></iframe>`;
   const article = `<nav>Documentation menu</nav><main data-pagefind-body>
@@ -2265,17 +2264,24 @@ async function stitchPage(t, settings, {url = stitchUrl, childFirst = false} = {
     <pre>Do not send</pre></div></div><footer>Previous page</footer></main>`;
   const html = new Map([
     [url, embed(companionUrl) + embed('https://other.test/docs/mcp/setup')],
-    [companionUrl, embed(docs)], [docs, article],
+    [companionUrl, embed(docs)], [docs, article], ['https://other.test/docs/mcp/setup', article],
   ]);
-  await page.route('**/*', route => route.fulfill({
-    contentType:'text/html', body:'<!doctype html><html lang="en"><body>' + (html.get(route.request().url()) ?? article),
-  }));
+  const page = await framePage(t, settings, url, html, childFirst);
+  return {page, frame:page.frame({url:docs})};
+}
+
+async function framePage(t, settings, url, html, childFirst = false) {
+  const page = await testPage(t);
+  await page.route('**/*', route => {
+    const content = html.get(route.request().url()) ?? '';
+    return route.fulfill({contentType:'text/html', body:'<!doctype html>' +
+      (content.startsWith('<html') ? content : '<html lang="en"><body>' + content)});
+  });
   await page.goto(url);
-  const frame = page.frame({url:docs});
   // Model Tampermonkey's shared values and remote change listeners across origins.
   await page.exposeBinding('shareValue', async ({frame:sender}, key, value) => {
     await Promise.all(page.frames().filter(f => f !== sender).map(f =>
-      f.evaluate(([key, value]) => window.receiveValue(key, value), [key, value])));
+      f.evaluate(([key, value]) => window.receiveValue?.(key, value), [key, value])));
   });
   const frames = page.frames();
   for (const f of frames) {
@@ -2292,7 +2298,7 @@ async function stitchPage(t, settings, {url = stitchUrl, childFirst = false} = {
     });
   }
   for (const f of childFirst ? frames.reverse() : frames) await f.addScriptTag({content:code});
-  return {page, frame};
+  return page;
 }
 
 test('Stitch translates only the nested docs, with one menu and working shortcuts and settings', async t => {
@@ -2327,7 +2333,7 @@ test('Stitch translates only the nested docs, with one menu and working shortcut
 
 test('Stitch respects top-level site preferences when the document is ready before the outer page', async t => {
   const {page, frame} = await stitchPage(t, {'auto:https://stitch.google.com':false}, {childFirst:true});
-  await page.waitForFunction(() => settings['stitch:status']?.enabled === false);
+  await page.waitForFunction(() => settings['frame:status']?.enabled === false);
   assert.deepEqual(await sent(frame), []);
   await menuToggle(page);
   await count(frame, 2);
@@ -2357,4 +2363,112 @@ test('unrelated sites cannot activate an embedded Stitch document', async t => {
   assert.deepEqual(await menuLabels(frame), []);
   assert.deepEqual(await sent(frame), []);
   assert.deepEqual(await sent(page), []);
+});
+
+const outerUrl = 'https://reader.test/book';
+const innerUrl = 'https://papers.example.test/text';
+const chapter = '<article><h1>Chapter one</h1><p>This document introduces the principles of fluid dynamics.</p>' +
+  '<p>The next example illustrates why the pressure increases.</p></article>';
+const large = (src, attrs = '') => `<iframe src="${src}" width="900" height="620" ${attrs}></iframe>`;
+
+test('generic iframe recognition follows automatic translation for same-origin and cross-origin documents', async t => {
+  for (const src of ['https://reader.test/page', innerUrl]) {
+    const page = await framePage(t, ai, outerUrl, new Map([
+      [outerUrl, large(src)], [src, '<nav>Chapter menu</nav>' + chapter + '<aside>Recommended papers</aside>'],
+    ]));
+    const frame = page.frame({url:src});
+    await count(frame, 3);
+    assert.deepEqual(await sent(frame), ['Chapter one','This document introduces the principles of fluid dynamics.',
+      'The next example illustrates why the pressure increases.']);
+    assert.deepEqual(await sent(page), []);
+    assert.deepEqual(await menuLabels(frame), []);
+    await page.waitForFunction(() => settings['frame:status']?.enabled === true);
+    await menuToggle(page);
+    await count(frame, 0);
+    await menuToggle(page);
+    await count(frame, 3);
+  }
+});
+
+test('generic iframe checks outer and inner exclusions and requires two explicit languages for automatic translation', async t => {
+  for (const [settings, lang] of [[{excludedDomains:['reader.test']},'en'],[{excludedDomains:['example.test']},'en'],
+    [{'auto:https://papers.example.test':false},'en'],[{},'zh-Hans'],[{},'']]) {
+    const page = await framePage(t, settings, outerUrl, new Map([
+      [outerUrl, large(innerUrl)], [innerUrl, '<html lang="' + lang + '"><body>' + chapter],
+    ]), true);
+    const frame = page.frame({url:innerUrl});
+    await page.waitForFunction(() => settings['frame:status']?.enabled === false);
+    assert.deepEqual(await sent(frame), []);
+    await menuToggle(page);
+    await count(frame, 3);
+  }
+});
+
+test('generic iframe waits for prose, supports a wrapper, and releases the menu when the frame disappears', async t => {
+  const wrapper = 'https://papers.example.test/wrapper';
+  const page = await framePage(t, {}, outerUrl, new Map([
+    [outerUrl, large(wrapper)], [wrapper, large(innerUrl)], [innerUrl,'<main>Loading</main>'],
+  ]));
+  const frame = page.frame({url:innerUrl});
+  await page.waitForTimeout(220);
+  assert.deepEqual(await sent(frame), []);
+  await frame.locator('main').evaluate((el, content) => el.innerHTML = content, chapter);
+  await count(frame, 3);
+  await page.locator('iframe').evaluate((el, content) => el.parentElement.innerHTML = content, chapter);
+  await count(page, 3);
+  await menuToggle(page);
+  await count(page, 0);
+});
+
+test('generic iframe rejects widgets, hidden frames, forms, editors, link lists and secondary articles', async t => {
+  for (const [shell, body] of [
+    [large(innerUrl, 'hidden'),chapter], [large(innerUrl, 'title="Advertisement"'),chapter],
+    ['<iframe src="' + innerUrl + '"></iframe>',chapter],
+    [large(innerUrl),'<form><input type="password"></form>' + chapter],
+    [large(innerUrl),'<div contenteditable="true">Draft</div>' + chapter],
+    [large(innerUrl),'<main><h1>Menu</h1><p><a>These links are the only content on the page.</a></p></main>'],
+    [large(innerUrl) + chapter,chapter],
+  ]) {
+    const page = await framePage(t, {}, outerUrl, new Map([[outerUrl,shell],[innerUrl,body]]));
+    await page.waitForTimeout(300);
+    assert.deepEqual(await sent(page.frame({url:innerUrl})), []);
+    if (shell.includes(chapter)) assert.equal((await sent(page)).length, 3);
+  }
+});
+
+test('generic iframe suspends when hidden and rechecks the document when visible again', async t => {
+  const page = await framePage(t, {}, outerUrl, new Map([[outerUrl,large(innerUrl)],[innerUrl,chapter]]));
+  const frame = page.frame({url:innerUrl});
+  await count(frame, 3);
+  await page.locator('iframe').evaluate(el => el.hidden = true);
+  // Chromium pauses animation frames inside a hidden iframe.
+  await page.waitForFunction(() => settings['frame:status']?.detached);
+  assert.equal(await frame.locator(output).count(), 0);
+  await frame.locator('article').evaluate(el => el.innerHTML += '<p>Later chapter text</p>');
+  await page.waitForTimeout(280);
+  assert.equal((await sent(frame)).length, 3);
+  await page.locator('iframe').evaluate(el => el.hidden = false);
+  await count(frame, 4);
+  assert.equal((await sent(frame)).at(-1), 'Later chapter text');
+  await frame.locator('article').evaluate(el => el.contentEditable = 'true');
+  await count(frame, 0);
+});
+
+test('generic iframe ignores page-supplied translation commands and keeps manual stops through layout changes', async t => {
+  const page = await framePage(t, {defaultTranslate:false}, outerUrl, new Map([[outerUrl,large(innerUrl)],[innerUrl,chapter]]));
+  const frame = page.frame({url:innerUrl});
+  await page.waitForFunction(() => settings['frame:status']?.enabled === false);
+  await page.evaluate(() => document.querySelector('iframe').contentWindow.postMessage({action:'toggle',manual:true},'*'));
+  await page.waitForTimeout(250);
+  assert.deepEqual(await sent(frame), []);
+  await menuToggle(page);
+  await count(frame, 3);
+  await menuToggle(page);
+  await count(frame, 0);
+  await page.locator('iframe').evaluate(el => el.style.display = 'none');
+  await page.waitForTimeout(270);
+  await page.locator('iframe').evaluate(el => el.style.display = '');
+  await page.waitForTimeout(380);
+  assert.deepEqual(await menuLabels(page), ['翻译正文','打开设置']);
+  assert.equal(await frame.locator(output).count(), 0);
 });
