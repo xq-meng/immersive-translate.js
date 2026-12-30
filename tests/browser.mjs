@@ -14,7 +14,7 @@ after(async () => browser?.close());
 // Most existing scenarios start with a manual action. Test the real defaults
 // through loadPage, keeping those manual fixtures explicitly opted out.
 const setup = (t, html, settings, url) => loadPage(t, html, {defaultTranslate:false, ...settings}, url, 'en');
-async function loadPage(t, html, settings = {}, url = 'https://reader.test/article', lang = '', head = '') {
+async function testPage(t) {
   const page = await browser.newPage({ viewport: { width: 1024, height: 760 } });
   const errors = [];
   page.on('pageerror', error => errors.push(error.stack || error.message));
@@ -23,11 +23,22 @@ async function loadPage(t, html, settings = {}, url = 'https://reader.test/artic
     assert.deepEqual(errors, []);
   });
   page.setDefaultTimeout(5500);
+  return page;
+}
+
+async function loadPage(t, html, settings = {}, url = 'https://reader.test/article', lang = '', head = '') {
+  const page = await testPage(t);
   await page.route('**/*', route => route.fulfill({
     contentType: 'text/html; charset=utf-8', body: '<!doctype html>' + head + '<body>' + html + '</body>',
   }));
   await page.goto(url);
   if (lang) await page.evaluate(lang => document.documentElement.lang = lang, lang);
+  await mockUserscript(page, settings);
+  await page.addScriptTag({ content: code });
+  return page;
+}
+
+async function mockUserscript(page, settings) {
   await page.evaluate(settings => {
     window.calls = [];
     window.menus = new Map();
@@ -71,8 +82,6 @@ async function loadPage(t, html, settings = {}, url = 'https://reader.test/artic
       return handle;
     };
   }, settings);
-  await page.addScriptTag({ content: code });
-  return page;
 }
 
 const output = '[data-duidu-text]';
@@ -2241,4 +2250,111 @@ test('GitHub Issues follow in-page navigation and newly rendered comments withou
     </div></li>`));
   await count(page, 2);
   assert.deepEqual(await sent(page), ['Repository overview','Steps to reproduce','Try another version.']);
+});
+
+const stitchUrl = 'https://stitch.google.com/docs/mcp/setup';
+const companionUrl = 'https://app-companion-430619.appspot.com/docs/mcp/setup';
+async function stitchPage(t, settings, {url = stitchUrl, childFirst = false} = {}) {
+  const page = await testPage(t);
+  const docs = companionUrl + '/index.html';
+  const embed = src => `<iframe width="700" height="480" src="${src}"></iframe>`;
+  const article = `<nav>Documentation menu</nav><main data-pagefind-body>
+    <p class="category-type">Setup category</p><h1>Setting up tools</h1>
+    <div class="sl-markdown-content"><p>Run <code>tool()</code> locally.</p>
+    <a class="sl-anchor-link">Link to section</a><div class="expressive-code"><div>Copy code</div>
+    <pre>Do not send</pre></div></div><footer>Previous page</footer></main>`;
+  const html = new Map([
+    [url, embed(companionUrl) + embed('https://other.test/docs/mcp/setup')],
+    [companionUrl, embed(docs)], [docs, article],
+  ]);
+  await page.route('**/*', route => route.fulfill({
+    contentType:'text/html', body:'<!doctype html><html lang="en"><body>' + (html.get(route.request().url()) ?? article),
+  }));
+  await page.goto(url);
+  const frame = page.frame({url:docs});
+  // Model Tampermonkey's shared values and remote change listeners across origins.
+  await page.exposeBinding('shareValue', async ({frame:sender}, key, value) => {
+    await Promise.all(page.frames().filter(f => f !== sender).map(f =>
+      f.evaluate(([key, value]) => window.receiveValue(key, value), [key, value])));
+  });
+  const frames = page.frames();
+  for (const f of frames) {
+    await mockUserscript(f, settings);
+    await f.evaluate(() => {
+      const listeners = new Map();
+      window.GM_addValueChangeListener = (key, fn) => listeners.set(key, fn);
+      window.GM_setValue = (key, value) => shareValue(key, settings[key] = value);
+      window.receiveValue = (key, value) => {
+        const old = settings[key];
+        settings[key] = value;
+        listeners.get(key)?.(key, old, value, true);
+      };
+    });
+  }
+  for (const f of childFirst ? frames.reverse() : frames) await f.addScriptTag({content:code});
+  return {page, frame};
+}
+
+test('Stitch translates only the nested docs, with one menu and working shortcuts and settings', async t => {
+  assert.doesNotMatch(code, /@noframes/);
+  const {page, frame} = await stitchPage(t, ai);
+  await count(frame, 2);
+  await page.waitForFunction(() => menus.get(0).name === '恢复原文');
+  assert.deepEqual(await menuLabels(page), ['恢复原文','打开设置']);
+  assert.deepEqual(await sent(frame), ['Setting up tools','Run ⟦1⟧ locally.']);
+  for (const f of page.frames()) {
+    if (f !== frame) assert.deepEqual(await sent(f), []);
+    if (f !== page.mainFrame()) assert.deepEqual(await menuLabels(f), []);
+  }
+  await frame.locator('h1').hover();
+  await page.keyboard.press('Alt+q');
+  await count(frame, 1);
+  await page.keyboard.press('Alt+q');
+  await count(frame, 2);
+  const settingsPage = await openSettings(page);
+  await settingsPage.getByText('已译 2 段', {exact:true}).waitFor();
+  await settingsPage.getByRole('button', {name:'添加本站'}).click();
+  await count(frame, 0);
+  await page.waitForFunction(() => menus.get(0).name === '翻译正文');
+  assert.deepEqual(await page.evaluate(() => settings.excludedDomains), ['stitch.google.com']);
+  await menuToggle(page);
+  await count(frame, 2);
+  await frame.locator('h1').click();
+  await toggle(page);
+  await count(frame, 0);
+  await page.waitForFunction(() => menus.get(0).name === '翻译正文');
+});
+
+test('Stitch respects top-level site preferences when the document is ready before the outer page', async t => {
+  const {page, frame} = await stitchPage(t, {'auto:https://stitch.google.com':false}, {childFirst:true});
+  await page.waitForFunction(() => settings['stitch:status']?.enabled === false);
+  assert.deepEqual(await sent(frame), []);
+  await menuToggle(page);
+  await count(frame, 2);
+  await menuToggle(page);
+  await count(frame, 0);
+});
+
+test('Stitch prefetches nearby paragraphs inside its own viewport and stops outside docs', async t => {
+  const {frame} = await stitchPage(t, {});
+  await count(frame, 2);
+  await frame.locator('main').evaluate(el => el.insertAdjacentHTML('beforeend',
+    '<p style="margin-top:550px">Next screen</p><p style="margin-top:3000px">Distant content</p>'));
+  await count(frame, 3);
+  assert.equal((await sent(frame)).at(-1), 'Next screen');
+  await frame.evaluate(() => {
+    history.pushState(null, '', '/projects/123');
+    document.body.innerHTML = '<article><p>Unrelated project details</p></article>';
+  });
+  await frame.waitForTimeout(400);
+  assert.deepEqual(await sent(frame), ['Setting up tools','Run ⟦1⟧ locally.','Next screen']);
+});
+
+test('unrelated sites cannot activate an embedded Stitch document', async t => {
+  const {page, frame} = await stitchPage(t, {}, {url:'https://unrelated.test/docs/mcp/setup'});
+  await frame.evaluate(() => window.postMessage({action:'toggle', manual:true}, location.origin));
+  await page.waitForTimeout(300);
+  assert.deepEqual(await menuLabels(frame), []);
+  assert.deepEqual(await sent(frame), []);
+  assert.deepEqual(await sent(page), []);
 });

@@ -2,9 +2,10 @@ import {arxiv} from './arxiv.js';
 import {github} from './github.js';
 import {gitlab} from './gitlab.js';
 import {openreview} from './openreview.js';
+import {stitch} from './stitch.js';
 import {BLOCK, EXCLUDED, EXTRA, allowed} from '../structure.js';
 
-const sites = [openreview, arxiv, github, gitlab];
+const sites = [openreview, arxiv, github, gitlab, stitch];
 
 export function siteFor(hostname) {
   const host = hostname.toLowerCase().replace(/\.$/, '');

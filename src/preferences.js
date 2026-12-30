@@ -18,7 +18,8 @@ export function readDomains() {
 }
 
 export class Preferences {
-  constructor() {
+  constructor(origin = location.origin) {
+    this.origin = origin;
     this.provider = GM_getValue('provider', 'google');
     this.api = GM_getValue('api', null);
     this.target = GM_getValue('target', 'zh-CN');
@@ -37,7 +38,7 @@ export class Preferences {
     const stored = GM_getValue('excludedLanguages', initial);
     this.excludedLanguages = new Set((Array.isArray(stored) ? stored : initial)
       .filter(key => Object.hasOwn(sourceLanguages, key)));
-    this.hostname = location.hostname.toLowerCase().replace(/\.$/, '');
+    this.hostname = new URL(origin).hostname.toLowerCase().replace(/\.$/, '');
     this.excludedDomains = readDomains();
     this.pageLanguage = normalizeLanguage(document.documentElement.lang);
   }
@@ -49,7 +50,7 @@ export class Preferences {
   get siteKey() {
     // The origin's opt-in applies only to the selected service and endpoint.
     const prefix = this.activeApi ? 'auto-api:' + endpoint(this.api.base) + ':' : 'auto:';
-    return prefix + location.origin;
+    return prefix + this.origin;
   }
 
   get blockedBy() {

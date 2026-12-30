@@ -42,7 +42,12 @@ export class Reading {
           this.near.delete(entry.target);
         }
       }
-    }, { rootMargin: '240px 0px ' + Math.round(window.innerHeight * 2) + 'px 0px' });
+    }, {
+      // An implicit cross-origin root ignores the prefetch margin. In an
+      // embedded document use its own scrolling viewport instead.
+      root: window === window.top ? null : document,
+      rootMargin: '240px 0px ' + Math.round(window.innerHeight * 2) + 'px 0px',
+    });
     this.changes = new MutationObserver(list => this.changed(list));
     this.changes.observe(document.documentElement, {
       subtree: true, childList: true, characterData: true,
@@ -62,6 +67,7 @@ export class Reading {
   }
 
   inContent(el) {
+    if (window !== window.top && !this.rule?.include) return false;
     if (REDDIT && this.postId !== redditPostId()) return false;
     if (this.site && this.rule !== ruleFor(this.site, location.pathname)) return false;
     if (this.rule?.include) return inSiteRegion(el, this.rule);
